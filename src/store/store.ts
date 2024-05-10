@@ -1,10 +1,12 @@
 import { configureStore } from "@reduxjs/toolkit";
-import {DreamLibApi} from '../components/DreamLibApi/DreamLibApi'
+import { getTitleApi } from "../components/services/GetTitle"; 
+import { getTitleListApi } from "../components/services/GetTitleList"; 
 
 export const store = configureStore({
     reducer: {
-        [DreamLibApi.reducerPath]:DreamLibApi.reducer
-    
+        [getTitleApi.reducerPath]: getTitleApi.reducer,
+        [getTitleListApi.reducerPath]: getTitleListApi.reducer
     },
-    middleware: (getDefaultMeiddlwere) => getDefaultMeiddlwere().concat(DreamLibApi.middleware)
+    middleware: (getDefaultMiddleware) => 
+        getDefaultMiddleware().concat(getTitleApi.middleware, getTitleListApi.middleware)
 })
