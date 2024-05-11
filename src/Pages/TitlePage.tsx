@@ -3,11 +3,15 @@ import { useGetTitleQuery } from '../components/services/GetTitle';
 
 export const TitlePage: React.FC = () => {
     const { TitleSlug } = useParams<{ TitleSlug: string }>();
-  const {data: GetTitle = []} = useGetTitleQuery({TitleSlug});
+  const {data:titleDetails, isLoading} = useGetTitleQuery({TitleSlug});
+
+  if (isLoading) {
+    return <p>Загрузка...</p>;
+  }
 
   return (
     <div className="Carousel-Recommendations">
-      {GetTitle.map(({ImageTitle, GenreID, rating, TitleName,TitleStatus }:{ImageTitle:string, GenreID:string, rating:string, TitleName:string,TitleStatus:string ;}, index) => (
+      {titleDetails?.map(({ImageTitle, GenreID, rating, TitleName,TitleStatus }:{ImageTitle:string, GenreID:string, rating:string, TitleName:string,TitleStatus:string ;}, index) => (
           <div className="titlePage">
             <div className='title'>           
                  <img src={ImageTitle} alt="Обложка манги" className="titleImage" />

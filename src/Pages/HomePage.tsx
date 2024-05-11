@@ -3,9 +3,10 @@ import { useGetTitleListQuery } from '../components/services/GetTitleList';
 import { TitleListInterface} from '../components/interface/TitleListInterface';
 
 export const HomePage: React.FC = () => {
-  
-  const { data = { titles: [] } } = useGetTitleListQuery(undefined) as {data: TitleListInterface};
-  const titleList = data.titles;
+
+  const { data  } = useGetTitleListQuery()
+
+  const titleList = data?.titles;
 
   return (
     <div className="Carousel-Recommendations">
@@ -15,7 +16,6 @@ export const HomePage: React.FC = () => {
             <img src={imagetitle} alt="Обложка манги" className="titleImage" />
             <div className='titleinfo'>
               <p className="titleType">{type_of_work}</p>
-        
             </div>
             <h4 className="titleName">{title}</h4>
           </div>

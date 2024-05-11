@@ -1,5 +1,5 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import { TitleListInterface } from "../interface/TitleListInterface";
+import { Titles } from "../interface/TitleListInterface";
 
 export const getTitleListApi = createApi({
   reducerPath: 'getTitleListApi',
@@ -7,7 +7,7 @@ export const getTitleListApi = createApi({
     baseUrl: 'http://127.0.0.1:8000'
   }),
   endpoints: build => ({
-    GetTitleList: build.query<TitleListInterface, void>({
+    getTitleList: build.query<Titles, void>({
       query: () => ({
         url: 'api/home-detail/'
       })
@@ -16,3 +16,4 @@ export const getTitleListApi = createApi({
 })
 
 export const { useGetTitleListQuery } = getTitleListApi;
+
