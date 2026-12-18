@@ -1,3 +1,8 @@
+import 'dart:async';
+
+import 'feeds.dart';
+import 'updates.dart';
+
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
 import 'reader.dart';
@@ -27,6 +32,59 @@ class _BooksState extends State<Books> {
   int tab = 0;
   bool busy = false;
   Shelf get shelf => widget.shelf;
+  late final AppLifecycleListener life;
+  late final Timer timer;
+  final failed = <String>{};
+  bool checking = false;
+  bool active = true;
+  @override
+  void initState() {
+    super.initState();
+    life = AppLifecycleListener(
+      onResume: () {
+        active = true;
+        check();
+      },
+      onInactive: () => active = false,
+    );
+    timer = Timer.periodic(const Duration(minutes: 15), (_) {
+      if (active) check();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) check();
+    });
+  }
+
+  Future<void> check({bool manual = false}) async {
+    if (checking) return;
+    final due = shelf.items
+        .where(
+          (i) =>
+              i.feed != null &&
+              (manual ||
+                  DateTime.now().difference(i.feed!.checked) >=
+                      const Duration(hours: 6)),
+        )
+        .toList();
+    if (due.isEmpty) return;
+    setState(() => checking = true);
+    try {
+      for (final item in due) {
+        if (!mounted) break;
+        try {
+          final source = Webtoon.match(item.link!);
+          if (source == null) throw const FormatException();
+          await shelf.refresh(source);
+          failed.remove(item.id);
+        } catch (_) {
+          failed.add(item.id);
+        }
+      }
+    } finally {
+      if (mounted) setState(() => checking = false);
+    }
+  }
+
   void message(String text) {
     if (mounted) {
       ScaffoldMessenger.of(context)
@@ -112,12 +170,24 @@ class _BooksState extends State<Books> {
     );
   }
 
-  Future<void> addLink() async {
-    final data = await showDialog<(String, Uri)>(
+  Future<void> addLink([String initial = ""]) async {
+    final data = await showDialog<(String, Uri, bool)>(
       context: context,
-      builder: (_) => const LinkDialog(),
+      builder: (_) => LinkDialog(initial),
     );
-    if (data != null) result(await shelf.add(data.$1, link: data.$2));
+    if (data == null) return;
+    final source = Webtoon.match(data.$2);
+    if (source != null && data.$3) {
+      try {
+        result(await shelf.subscribe(source, data.$1));
+      } catch (_) {
+        message(
+          'Не удалось получить RSS. Попробуйте позже или сохраните ссылку без подписки.',
+        );
+      }
+    } else {
+      result(await shelf.add(data.$1, link: data.$2));
+    }
   }
 
   Future<void> external(Uri url) async {
@@ -127,6 +197,13 @@ class _BooksState extends State<Books> {
   }
 
   Future<void> read(Item item) async {
+    if (item.feed != null) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => SeriesPage(shelf, item.id)),
+      );
+      return;
+    }
     if (item.link != null) {
       await external(item.link!);
       return;
@@ -174,6 +251,8 @@ class _BooksState extends State<Books> {
   final search = TextEditingController();
   @override
   void dispose() {
+    life.dispose();
+    timer.cancel();
     search.dispose();
     super.dispose();
   }
@@ -185,12 +264,18 @@ class _BooksState extends State<Books> {
       margin: const EdgeInsets.only(bottom: 10),
       child: ListTile(
         leading: Icon(
-          item.link == null ? Icons.auto_stories_outlined : Icons.open_in_new,
+          item.feed != null
+              ? Icons.rss_feed
+              : item.link == null
+              ? Icons.auto_stories_outlined
+              : Icons.open_in_new,
           color: accent,
         ),
         title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text(
-          '${item.status}  ·  ${item.link?.host ?? "CBZ  ·  ${(page ?? 0) + 1} / ${item.count}"}',
+          item.feed != null
+              ? '${item.status} · WEBTOON · новых ${item.feed!.fresh}'
+              : '${item.status}  ·  ${item.link?.host ?? "CBZ  ·  ${(page ?? 0) + 1} / ${item.count}"}',
         ),
         onTap: () => guard(() => read(item)),
         trailing: PopupMenuButton<String>(
@@ -218,6 +303,10 @@ class _BooksState extends State<Books> {
         NavigationDestination(
           icon: Icon(Icons.explore_outlined),
           label: 'Каталог',
+        ),
+        NavigationDestination(
+          icon: Icon(Icons.notifications_none),
+          label: 'Обновления',
         ),
       ],
     ),
@@ -257,154 +346,173 @@ class _BooksState extends State<Books> {
                   ),
                   const SizedBox(height: 24),
                   Text(
-                    tab == 0 ? 'Библиотека' : 'Каталог',
+                    ['Библиотека', 'Каталог', 'Обновления'][tab],
                     style: const TextStyle(
                       fontSize: 30,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
                   const SizedBox(height: 16),
-                  if (tab == 0) ...[
-                    TextField(
-                      controller: search,
-                      onChanged: (v) => setState(() => query = v),
-                      decoration: InputDecoration(
-                        prefixIcon: const Icon(Icons.search),
-                        hintText: 'Название или сайт',
-                        filled: true,
-                        fillColor: panel,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(18),
-                          borderSide: BorderSide.none,
+                  if (tab == 2)
+                    Updates(
+                      shelf,
+                      checking ? null : () => check(manual: true),
+                      failed,
+                    )
+                  else ...[
+                    if (tab == 0) ...[
+                      TextField(
+                        controller: search,
+                        onChanged: (v) => setState(() => query = v),
+                        decoration: InputDecoration(
+                          prefixIcon: const Icon(Icons.search),
+                          hintText: 'Название или сайт',
+                          filled: true,
+                          fillColor: panel,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(18),
+                            borderSide: BorderSide.none,
+                          ),
+                          suffixIcon: query.isEmpty
+                              ? null
+                              : IconButton(
+                                  icon: const Icon(Icons.close),
+                                  onPressed: () {
+                                    search.clear();
+                                    setState(() => query = '');
+                                  },
+                                ),
                         ),
-                        suffixIcon: query.isEmpty
-                            ? null
-                            : IconButton(
-                                icon: const Icon(Icons.close),
-                                onPressed: () {
-                                  search.clear();
-                                  setState(() => query = '');
-                                },
+                      ),
+                      const SizedBox(height: 12),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (final s in ['Все', ...statuses])
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: ChoiceChip(
+                                  label: Text(s),
+                                  selected: filter == s,
+                                  showCheckmark: false,
+                                  onSelected: (_) => setState(() => filter = s),
+                                ),
                               ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (final s in ['Все', ...statuses])
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: ChoiceChip(
-                                label: Text(s),
-                                selected: filter == s,
-                                showCheckmark: false,
-                                onSelected: (_) => setState(() => filter = s),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ] else
-                    const Text(
-                      'Выберите сайт, скопируйте ссылку на произведение и добавьте её в библиотеку. Чтение откроется на сайте.',
-                      style: TextStyle(height: 1.55),
-                    ),
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: FilledButton.icon(
-                          onPressed: busy ? null : () => guard(importBook),
-                          icon: const Icon(Icons.file_open_outlined),
-                          label: const Text('Открыть CBZ'),
+                          ],
                         ),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: busy ? null : () => guard(addLink),
-                          icon: const Icon(Icons.link),
-                          label: const Text('Ссылка'),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (busy) const LinearProgressIndicator(),
-                  const SizedBox(height: 20),
-                  if (tab == 0) ...[
-                    if (items.isEmpty && !demo)
+                    ] else
                       const Text(
-                        'Ничего не найдено. Измените поиск или фильтр.',
+                        'Вставьте ссылку на серию WEBTOON для подписки на RSS. Ссылки на другие площадки сохраняются как закладки.',
+                        style: TextStyle(height: 1.55),
                       ),
-                    for (final item in items) tile(item),
-                  ] else ...[
-                    for (final pair in sources.entries)
+                    const SizedBox(height: 18),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: busy ? null : () => guard(importBook),
+                            icon: const Icon(Icons.file_open_outlined),
+                            label: const Text('Открыть CBZ'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: busy ? null : () => guard(addLink),
+                            icon: const Icon(Icons.link),
+                            label: const Text('Ссылка'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (busy) const LinearProgressIndicator(),
+                    const SizedBox(height: 20),
+                    if (tab == 0) ...[
+                      if (items.isEmpty && !demo)
+                        const Text(
+                          'Ничего не найдено. Измените поиск или фильтр.',
+                        ),
+                      for (final item in items) tile(item),
+                    ] else ...[
                       Card(
                         color: panel,
                         child: ListTile(
-                          title: Text(pair.key),
-                          subtitle: Text(pair.value),
-                          trailing: const Icon(Icons.open_in_new),
-                          onTap: () =>
-                              guard(() => external(Uri.https(pair.value, '/'))),
+                          leading: const Icon(Icons.rss_feed, color: accent),
+                          title: const Text('WEBTOON Now'),
+                          subtitle: const Text('Пример подписки на выпуски'),
+                          trailing: const Icon(Icons.add_circle_outline),
+                          onTap: () => guard(() => addLink(exampleSeries)),
                         ),
                       ),
-                    const SizedBox(height: 20),
-                  ],
-                  if (demo || tab == 1)
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(22),
-                      child: Material(
-                        color: panel,
-                        child: InkWell(
-                          onTap: () => Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => widget.demo),
+                      for (final pair in sources.entries)
+                        Card(
+                          color: panel,
+                          child: ListTile(
+                            title: Text(pair.key),
+                            subtitle: Text(pair.value),
+                            trailing: const Icon(Icons.open_in_new),
+                            onTap: () => guard(
+                              () => external(Uri.https(pair.value, '/')),
+                            ),
                           ),
-                          child: Row(
-                            children: [
-                              Image.asset(
-                                'assets/1-1.png',
-                                width: 112,
-                                height: 164,
-                                fit: BoxFit.cover,
-                              ),
-                              const Expanded(
-                                child: Padding(
-                                  padding: EdgeInsets.all(14),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'В приложении',
-                                        style: TextStyle(color: accent),
-                                      ),
-                                      SizedBox(height: 6),
-                                      Text(
-                                        'Море огней',
-                                        style: TextStyle(
-                                          fontSize: 21,
-                                          fontWeight: FontWeight.bold,
+                        ),
+                      const SizedBox(height: 20),
+                    ],
+                    if (demo || tab == 1)
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(22),
+                        child: Material(
+                          color: panel,
+                          child: InkWell(
+                            onTap: () => Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => widget.demo),
+                            ),
+                            child: Row(
+                              children: [
+                                Image.asset(
+                                  'assets/1-1.png',
+                                  width: 112,
+                                  height: 164,
+                                  fit: BoxFit.cover,
+                                ),
+                                const Expanded(
+                                  child: Padding(
+                                    padding: EdgeInsets.all(14),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'В приложении',
+                                          style: TextStyle(color: accent),
                                         ),
-                                      ),
-                                      SizedBox(height: 6),
-                                      Text('2 главы · офлайн'),
-                                    ],
+                                        SizedBox(height: 6),
+                                        Text(
+                                          'Море огней',
+                                          style: TextStyle(
+                                            fontSize: 21,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                        SizedBox(height: 6),
+                                        Text('2 главы · офлайн'),
+                                      ],
+                                    ),
                                   ),
                                 ),
-                              ),
-                              const Padding(
-                                padding: EdgeInsets.only(right: 12),
-                                child: Icon(Icons.chevron_right),
-                              ),
-                            ],
+                                const Padding(
+                                  padding: EdgeInsets.only(right: 12),
+                                  child: Icon(Icons.chevron_right),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                  ],
                 ],
               );
             },
@@ -416,13 +524,18 @@ class _BooksState extends State<Books> {
 }
 
 class LinkDialog extends StatefulWidget {
-  const LinkDialog({super.key});
+  final String initial;
+  const LinkDialog(this.initial, {super.key});
   @override
   State<LinkDialog> createState() => _LinkDialogState();
 }
 
 class _LinkDialogState extends State<LinkDialog> {
-  String url = '', name = '';
+  late String url = widget.initial;
+  String name = '';
+  bool subscribe = true;
+  bool get available =>
+      Webtoon.match(Uri.tryParse(url.trim()) ?? Uri()) != null;
   String? error;
   @override
   Widget build(BuildContext context) => AlertDialog(
@@ -431,10 +544,14 @@ class _LinkDialogState extends State<LinkDialog> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          TextField(
-            autofocus: true,
+          TextFormField(
+            initialValue: url,
+            autofocus: widget.initial.isEmpty,
             keyboardType: TextInputType.url,
-            onChanged: (v) => url = v,
+            onChanged: (v) => setState(() {
+              url = v;
+              error = null;
+            }),
             decoration: InputDecoration(
               labelText: 'https://…',
               errorText: error,
@@ -447,7 +564,18 @@ class _LinkDialogState extends State<LinkDialog> {
             ),
           ),
           const SizedBox(height: 16),
-          const Text('Ссылка откроется в браузере. Главы не скачиваются.'),
+          if (available)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Следить за выпусками'),
+              subtitle: const Text(
+                'Загружать названия и ссылки из RSS WEBTOON',
+              ),
+              value: subscribe,
+              onChanged: (v) => setState(() => subscribe = v),
+            )
+          else
+            const Text('Ссылка откроется в браузере. Главы не скачиваются.'),
         ],
       ),
     ),
@@ -459,12 +587,16 @@ class _LinkDialogState extends State<LinkDialog> {
       FilledButton(
         onPressed: () {
           try {
-            Navigator.pop(context, (name, parseLink(url)));
+            Navigator.pop(context, (
+              name,
+              parseLink(url),
+              available && subscribe,
+            ));
           } on FormatException catch (e) {
             setState(() => error = e.message);
           }
         },
-        child: const Text('Сохранить'),
+        child: Text(available && subscribe ? 'Подписаться' : 'Сохранить'),
       ),
     ],
   );

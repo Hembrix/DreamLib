@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'feeds.dart';
+
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -79,10 +81,12 @@ class Item {
   final Uint8List? bytes;
   final int count;
   final String status;
+  final Feed? feed;
   const Item(
     this.id,
     this.title, {
     this.link,
+    this.feed,
     this.bytes,
     this.count = 0,
     this.status = 'В планах',
@@ -120,6 +124,7 @@ class Shelf extends ChangeNotifier {
         bytes: (v['file'] as Blob?)?.bytes,
         count: v['count'] as int? ?? 0,
         status: v['status'] as String,
+        feed: v['feed'] == null ? null : Feed.fromMap(v['feed'] as Map),
       );
     }).toList();
     notifyListeners();
@@ -155,4 +160,37 @@ class Shelf extends ChangeNotifier {
     await store.record(item.id).delete(db);
     await reload();
   }
+
+  Future<bool> subscribe(SeriesSource source, String alias) async {
+    if (items.any((i) => i.id == source.key)) return false;
+    final feed = await source.fetch();
+    final added = await store.record(source.key).add(db, {
+      'title': alias.trim().isEmpty ? feed.title : alias.trim(),
+      'time': DateTime.now().millisecondsSinceEpoch,
+      'status': 'В планах',
+      'url': source.series.toString(),
+      'feed': feed.toMap(),
+    });
+    await reload();
+    return added != null;
+  }
+
+  Future<void> _editFeed(String key, Feed Function(Feed) edit) async {
+    final record = store.record(key);
+    await db.transaction((txn) async {
+      final row = await record.get(txn);
+      if (row == null || row['feed'] == null) return;
+      final feed = edit(Feed.fromMap(row['feed'] as Map));
+      await record.update(txn, {'feed': feed.toMap()});
+    });
+    await reload();
+  }
+
+  Future<void> refresh(SeriesSource source) async {
+    final update = await source.fetch();
+    await _editFeed(source.key, (old) => update.merge(old));
+  }
+
+  Future<void> mark(Item item, [String? episode]) =>
+      _editFeed(item.id, (feed) => feed.markRead(episode));
 }
