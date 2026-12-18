@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'library.dart';
+import 'books.dart';
+import 'shelf.dart';
 
 const mint = Color(0xffa6ecd6);
 const surface = Color(0xff1a2030);
@@ -15,13 +17,14 @@ Future<void> main() async {
     await rootBundle.loadString('assets/index.html'),
   );
   final history = await History.open();
-  runApp(DreamLib(chapters, history));
+  runApp(DreamLib(chapters, history, shelf: await Shelf.open()));
 }
 
 class DreamLib extends StatelessWidget {
   final List<Chapter> chapters;
   final History history;
-  const DreamLib(this.chapters, this.history, {super.key});
+  final Shelf? shelf;
+  const DreamLib(this.chapters, this.history, {this.shelf, super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'DreamLib',
@@ -34,7 +37,9 @@ class DreamLib extends StatelessWidget {
         brightness: Brightness.dark,
       ).copyWith(primary: mint),
     ),
-    home: Library(chapters, history),
+    home: shelf == null
+        ? Library(chapters, history)
+        : Books(shelf!, history, Library(chapters, history)),
   );
 }
 
@@ -162,9 +167,10 @@ class Library extends StatelessWidget {
                 padding: const EdgeInsets.fromLTRB(20, 22, 20, 30),
                 child: Column(
                   children: [
-                    const Row(
+                    Row(
                       children: [
-                        Icon(Icons.auto_stories_rounded, color: mint),
+                        if (Navigator.canPop(context)) const BackButton(),
+                        const Icon(Icons.auto_stories_rounded, color: mint),
                         SizedBox(width: 10),
                         Text(
                           'DreamLib',
