@@ -1,0 +1,450 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:archive/archive.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:image_size_getter/image_size_getter.dart' as img;
+import 'package:material_ui/material_ui.dart';
+
+import 'library.dart';
+import 'reading_options.dart';
+
+class Reader extends StatefulWidget {
+  final List<Chapter> chapters;
+  final int index;
+  final History history;
+  final List<ArchiveFile>? files;
+  const Reader(this.chapters, this.index, this.history, {super.key})
+    : files = null;
+  Reader.archive(
+    String id,
+    String title,
+    List<ArchiveFile> pages,
+    this.history, {
+    super.key,
+  }) : files = pages,
+       index = 0,
+       chapters = [Chapter(id, title, pages.map((f) => f.name).toList())];
+  @override
+  State<Reader> createState() => _ReaderState();
+}
+
+// Cumulative offsets keep the same fractional page visible on resize.
+class StripLayout {
+  final List<double> offsets = [0];
+  final double gap, width;
+  StripLayout(this.width, this.gap, List<double> ratios) {
+    for (final ratio in ratios) {
+      offsets.add(offsets.last + ratio * width + gap);
+    }
+  }
+  double pixels(double page) {
+    final i = page.floor();
+    return offsets[i] + (page - i) * (offsets[i + 1] - offsets[i] - gap);
+  }
+
+  double pageAt(double pixels) {
+    var lo = 0, hi = offsets.length - 1;
+    while (hi - lo > 1) {
+      final mid = (lo + hi) ~/ 2;
+      if (offsets[mid] <= pixels) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo +
+        ((pixels - offsets[lo]) / (offsets[lo + 1] - offsets[lo] - gap)).clamp(
+          0.0,
+          0.99999,
+        );
+  }
+}
+
+class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
+  Chapter get chapter => widget.chapters[widget.index];
+  int get count => chapter.pages.length;
+  String get book => widget.files == null ? 'demo' : chapter.id;
+  bool get hasNext => widget.index + 1 < widget.chapters.length;
+  late ReadingOptions o = ReadingOptions.load(
+    widget.history.settings,
+    book,
+    widget.files == null,
+  );
+  late double position = (widget.history.positions[chapter.id] ?? 0).clamp(
+    0.0,
+    count - 0.001,
+  );
+  int get page => position.floor();
+  late final ratios =
+      widget.files?.map((f) {
+        final size = img.ImageSizeGetter.getSizeResult(
+          img.MemoryInput(f.content),
+        ).size;
+        return size.needRotate
+            ? size.width / size.height
+            : size.height / size.width;
+      }).toList() ??
+      List.filled(count, 4 / 3);
+  StripLayout? layout;
+  ScrollController? scroll;
+  PageController? pager;
+  Timer? timer;
+  final zoom = TransformationController();
+  late final Ticker ticker;
+  late final AppLifecycleListener life;
+  Duration previous = Duration.zero;
+  bool visible = true, zoomed = false;
+  bool get playing => ticker.isActive;
+
+  @override
+  void initState() {
+    super.initState();
+    ticker = createTicker(tick);
+    life = AppLifecycleListener(
+      onInactive: () {
+        stop();
+        save();
+      },
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) save();
+    });
+  }
+
+  void save() {
+    timer?.cancel();
+    widget.history.save(chapter.id, position);
+  }
+
+  void updatePosition(double next) {
+    final old = page;
+    position = next;
+    if (old != page) {
+      setState(() {});
+      save();
+    }
+    timer?.cancel();
+    timer = Timer(const Duration(milliseconds: 300), save);
+  }
+
+  void tick(Duration elapsed) {
+    final delta = elapsed - previous;
+    previous = elapsed;
+    final c = scroll;
+    if (c == null || !c.hasClients) return;
+    final end = c.position.maxScrollExtent;
+    final target =
+        c.offset + min(delta.inMicroseconds / 1000000, 0.1) * o.speed;
+    c.jumpTo(min(target, end));
+    if (target >= end) stop();
+  }
+
+  void stop() {
+    if (!playing) return;
+    ticker.stop();
+    setState(() => visible = true);
+    save();
+  }
+
+  void start() {
+    previous = Duration.zero;
+    ticker.start();
+    setState(() => visible = false);
+  }
+
+  void finish() {
+    stop();
+    save();
+    if (hasNext) {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (_) =>
+              Reader(widget.chapters, widget.index + 1, widget.history),
+        ),
+      );
+    } else {
+      Navigator.pop(context);
+    }
+  }
+
+  void go(int target) {
+    stop();
+    if (target < 0 || target >= count) return;
+    if (o.strip) {
+      final c = scroll!;
+      c.jumpTo(
+        min(layout!.pixels(target.toDouble()), c.position.maxScrollExtent),
+      );
+    } else {
+      pager!.jumpToPage(target);
+    }
+  }
+
+  void tap(TapUpDetails event, Size size) {
+    if (playing) {
+      stop();
+      return;
+    }
+    final point = event.localPosition;
+    final action = o.action(point.dx / size.width, point.dy / size.height);
+    if (action == 0 || zoomed) {
+      setState(() => visible = !visible);
+      return;
+    }
+    if (o.strip) {
+      final c = scroll!;
+      final next = c.offset + action * c.position.viewportDimension * 0.85;
+      c.animateTo(
+        next.clamp(0.0, c.position.maxScrollExtent),
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+      );
+    } else {
+      go(page + action);
+    }
+  }
+
+  Future<void> settings() async {
+    stop();
+    save();
+    final panel = StatefulBuilder(
+      builder: (context, rebuild) => OptionsPanel(
+        o,
+        () {
+          setState(() {
+            zoom.value = Matrix4.identity();
+            zoomed = false;
+          });
+        },
+        () {
+          setState(() {
+            zoom.value = Matrix4.identity();
+            zoomed = false;
+            o = ReadingOptions(widget.files == null);
+          });
+          rebuild(() {});
+        },
+      ),
+    );
+    if (MediaQuery.sizeOf(context).width >= 700) {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => Align(
+          alignment: Alignment.centerRight,
+          child: Material(child: SizedBox(width: 390, child: panel)),
+        ),
+      );
+    } else {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (_) => FractionallySizedBox(heightFactor: 0.80, child: panel),
+      );
+    }
+    if (!mounted) return;
+    try {
+      await o.persist(widget.history.settings, book);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Не удалось сохранить настройки')),
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    life.dispose();
+    zoom.dispose();
+    ticker.dispose();
+    scroll?.dispose();
+    pager?.dispose();
+    super.dispose();
+  }
+
+  Widget picture(int i) {
+    final files = widget.files;
+    final image = files == null
+        ? Image.asset(
+            'assets/${chapter.pages[i]}',
+            fit: BoxFit.contain,
+            semanticLabel: 'Кадр ${i + 1}',
+          )
+        : Image.memory(
+            files[i].content,
+            fit: BoxFit.contain,
+            semanticLabel: 'Страница ${i + 1}',
+            errorBuilder: (_, _, _) =>
+                const Center(child: Text('Ошибка изображения')),
+          );
+    if (o.brightness == 100) return image;
+    return ColorFiltered(
+      colorFilter: ColorFilter.mode(
+        Colors.black.withValues(alpha: 1 - o.brightness / 100),
+        BlendMode.srcATop,
+      ),
+      child: image,
+    );
+  }
+
+  Widget strip(BoxConstraints box) {
+    final width = min(box.maxWidth, 680.0) * o.width / 100;
+    if (scroll == null || layout?.width != width || layout?.gap != o.gap) {
+      scroll?.dispose();
+      final geometry = layout = StripLayout(width, o.gap, ratios);
+      final c = scroll = ScrollController(
+        initialScrollOffset: geometry.pixels(position),
+        keepScrollOffset: false,
+      );
+      c.addListener(() => updatePosition(geometry.pageAt(c.offset)));
+    }
+    return Center(
+      child: SizedBox(
+        width: width,
+        child: ListView.builder(
+          key: ObjectKey(scroll),
+          controller: scroll,
+          itemCount: count + 1,
+          itemExtentBuilder: (i, _) => i < count
+              ? ratios[i] * width + o.gap
+              : max(100.0, box.maxHeight - ratios.last * width),
+          itemBuilder: (_, i) {
+            if (i == count) {
+              return Align(
+                alignment: Alignment.topCenter,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 16),
+                  child: FilledButton(
+                    onPressed: finish,
+                    child: Text(hasNext ? 'Следующая глава' : 'К списку'),
+                  ),
+                ),
+              );
+            }
+            return Padding(
+              padding: EdgeInsets.only(bottom: o.gap),
+              child: picture(i),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget pages() {
+    pager ??= PageController(initialPage: page, keepPage: false);
+    return InteractiveViewer(
+      transformationController: zoom,
+      maxScale: 5,
+      panEnabled: zoomed,
+      onInteractionUpdate: (_) {
+        final active = zoom.value.getMaxScaleOnAxis() > 1.001;
+        if (active != zoomed) setState(() => zoomed = active);
+      },
+      child: PageView.builder(
+        controller: pager,
+        reverse: o.rtl,
+        itemCount: count,
+        physics: zoomed ? const NeverScrollableScrollPhysics() : null,
+        onPageChanged: (i) {
+          zoomed = false;
+          zoom.value = Matrix4.identity();
+          if (i != page) updatePosition(i.toDouble());
+        },
+        itemBuilder: (_, i) => Center(
+          child: FractionallySizedBox(
+            widthFactor: o.width / 100,
+            child: SizedBox.expand(child: picture(i)),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (o.strip) {
+      pager?.dispose();
+      pager = null;
+    } else {
+      scroll?.dispose();
+      scroll = null;
+    }
+    final reverse = !o.strip && o.rtl;
+    final controls = Row(
+      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+      children: [
+        IconButton(
+          tooltip: 'Предыдущая страница',
+          onPressed: page == 0 ? null : () => go(page - 1),
+          icon: Icon(reverse ? Icons.chevron_right : Icons.chevron_left),
+        ),
+        if (o.number) Text('${page + 1} / $count'),
+        IconButton(
+          tooltip: 'Следующая страница',
+          onPressed: page + 1 < count ? () => go(page + 1) : null,
+          icon: Icon(reverse ? Icons.chevron_left : Icons.chevron_right),
+        ),
+        if (o.strip)
+          IconButton(
+            tooltip: 'Автопрокрутка',
+            onPressed: start,
+            icon: const Icon(Icons.play_arrow_rounded),
+          ),
+        if (!o.strip && page + 1 == count)
+          IconButton(
+            tooltip: hasNext ? 'Следующая глава' : 'К списку',
+            onPressed: finish,
+            icon: const Icon(Icons.done),
+          ),
+        IconButton(
+          tooltip: 'Настройки чтения',
+          onPressed: settings,
+          icon: const Icon(Icons.tune),
+        ),
+      ],
+    );
+    return PopScope(
+      onPopInvokedWithResult: (ok, _) {
+        if (ok) save();
+      },
+      child: Scaffold(
+        backgroundColor: o.light ? const Color(0xfffaf7ef) : Colors.black,
+        appBar: visible
+            ? AppBar(
+                title: Text(
+                  widget.files == null
+                      ? '${chapter.id}. ${chapter.name}'
+                      : chapter.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              )
+            : null,
+        bottomNavigationBar: visible
+            ? Material(child: SafeArea(top: false, child: controls))
+            : null,
+        body: SafeArea(
+          child: LayoutBuilder(
+            builder: (_, box) => GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapUp: (event) => tap(event, box.biggest),
+              child: NotificationListener<ScrollStartNotification>(
+                onNotification: (n) {
+                  if (n.dragDetails != null) stop();
+                  return false;
+                },
+                child: o.strip ? strip(box) : pages(),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

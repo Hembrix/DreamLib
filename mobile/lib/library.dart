@@ -39,6 +39,7 @@ class History extends ChangeNotifier {
   final Map<String, double> positions = {};
   String? last;
   final Future<void> Function(String, double) write;
+  SharedPreferences? settings;
   History(this.write);
 
   static Future<History> open() async {
@@ -54,6 +55,7 @@ class History extends ChangeNotifier {
           history.positions[key.substring(5)] = await prefs.getDouble(key) ?? 0;
         }
       }
+      history.settings = await SharedPreferences.getInstance();
       return history;
     }
     final db = await openDatabase(
@@ -74,6 +76,7 @@ class History extends ChangeNotifier {
       history.last = id;
       history.positions[id] = (row['offset'] as num).toDouble();
     }
+    history.settings = await SharedPreferences.getInstance();
     return history;
   }
 

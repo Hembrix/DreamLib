@@ -1,6 +1,7 @@
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
-import 'package:archive/archive.dart';
+import 'reader.dart';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -135,7 +136,10 @@ class _BooksState extends State<Books> {
     if (!mounted) return;
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => Comic(item, pages, widget.history)),
+      MaterialPageRoute(
+        builder: (_) =>
+            Reader.archive(item.id, item.title, pages, widget.history),
+      ),
     );
     if (item.status == 'В планах') await shelf.status(item, 'Читаю');
   }
@@ -463,83 +467,5 @@ class _LinkDialogState extends State<LinkDialog> {
         child: const Text('Сохранить'),
       ),
     ],
-  );
-}
-
-class Comic extends StatefulWidget {
-  final Item item;
-  final List<ArchiveFile> pages;
-  final History history;
-  const Comic(this.item, this.pages, this.history, {super.key});
-  @override
-  State<Comic> createState() => _ComicState();
-}
-
-class _ComicState extends State<Comic> {
-  late int page = widget.history.positions[widget.item.id]?.toInt() ?? 0;
-  late final controller = PageController(initialPage: page);
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) widget.history.save(widget.item.id, page.toDouble());
-    });
-  }
-
-  @override
-  void dispose() {
-    controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: Colors.black,
-    appBar: AppBar(title: Text(widget.item.title)),
-    body: SafeArea(
-      child: Column(
-        children: [
-          Expanded(
-            child: PageView.builder(
-              controller: controller,
-              itemCount: widget.pages.length,
-              onPageChanged: (i) {
-                setState(() => page = i);
-                widget.history.save(widget.item.id, i.toDouble());
-              },
-              itemBuilder: (_, i) => InteractiveViewer(
-                maxScale: 5,
-                child: Image.memory(
-                  widget.pages[i].content,
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) =>
-                      const Center(child: Text('Не удалось показать страницу')),
-                ),
-              ),
-            ),
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              IconButton(
-                tooltip: 'Назад',
-                onPressed: page == 0
-                    ? null
-                    : () => controller.jumpToPage(page - 1),
-                icon: const Icon(Icons.chevron_left),
-              ),
-              Text('${page + 1} / ${widget.pages.length}'),
-              IconButton(
-                tooltip: 'Вперёд',
-                onPressed: page + 1 == widget.pages.length
-                    ? null
-                    : () => controller.jumpToPage(page + 1),
-                icon: const Icon(Icons.chevron_right),
-              ),
-            ],
-          ),
-        ],
-      ),
-    ),
   );
 }
