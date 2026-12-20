@@ -6,7 +6,23 @@ import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
-// Requests go only to canonical public title pages and known cover hosts.
+// Public page data is embedded as JSON. Never evaluate script contents.
+Iterable<Map> publicRows(String text) sync* {
+  if (!text.startsWith('window["__RQ_')) return;
+  final start = text.indexOf('.push({');
+  final end = text.lastIndexOf('})');
+  if (start < 0 || end <= start) return;
+  try {
+    final obj = jsonDecode(text.substring(start + 6, end + 1));
+    if (obj is! Map || obj['queries'] is! List) return;
+    for (final q in obj['queries']) {
+      if (q case {'state': {'data': {'json': Map row}}}) yield row;
+    }
+  } on FormatException {
+    return;
+  }
+}
+
 class TitleSource {
   final bool remanga;
   final String slug;
@@ -132,18 +148,10 @@ class TitleSource {
               match(target.replace(scheme: 'https'))?.key == key) {
             ld = obj;
           }
-        } else if (remanga && text.startsWith('window["__RQ_')) {
-          // Read optional translation data as JSON without executing scripts.
-          final start = text.indexOf('.push({');
-          final end = text.lastIndexOf('})');
-          if (start < 0 || end <= start) continue;
-          final obj = jsonDecode(text.substring(start + 6, end + 1));
-          if (obj is! Map || obj['queries'] is! List) continue;
-          for (final q in obj['queries']) {
-            if (q case {'state': {'data': {'json': Map row}}}) {
-              if (row['dir'] == slug && row['main_name'] is String) {
-                details = row;
-              }
+        } else if (remanga) {
+          for (final row in publicRows(text)) {
+            if (row['dir'] == slug && row['main_name'] is String) {
+              details = row;
             }
           }
         }
@@ -171,6 +179,7 @@ class TitleSource {
         '';
     final genres = ld['genre'];
     final branches = <String>[];
+    final translations = <String, String>{};
     if (details['branches'] case List rows) {
       for (final row in rows) {
         if (row case {'publishers': List teams, 'count_chapters': int count}) {
@@ -181,6 +190,11 @@ class TitleSource {
           branches.add(
             '${names.isEmpty ? "Перевод" : names.join(", ")} · Главы: $count',
           );
+          if (row['id'] case int id) {
+            translations[id.toString()] = names.isEmpty
+                ? 'Перевод $id'
+                : names.join(', ');
+          }
         }
       }
     }
@@ -198,6 +212,7 @@ class TitleSource {
       branches,
       start,
       image is String ? Uri.tryParse(image) : null,
+      translations: translations,
     );
   }
 }
@@ -207,14 +222,16 @@ class TitleInfo {
   final List<String> genres, branches;
   final String? first;
   final Uri? image;
+  final Map<String, String> translations;
   const TitleInfo(
     this.name,
     this.description,
     this.genres,
     this.branches,
     this.first,
-    this.image,
-  );
+    this.image, {
+    this.translations = const {},
+  });
   Map<String, Object?> toMap() => {
     'name': name,
     'description': description,
@@ -222,6 +239,7 @@ class TitleInfo {
     'branches': branches,
     'first': first,
     'image': image?.toString(),
+    'translations': translations,
   };
   factory TitleInfo.fromMap(Map row) => TitleInfo(
     row['name'],
@@ -230,6 +248,7 @@ class TitleInfo {
     List<String>.from(row['branches']),
     row['first'],
     row['image'] == null ? null : Uri.parse(row['image']),
+    translations: Map<String, String>.from(row['translations'] ?? const {}),
   );
 }
 

@@ -5,12 +5,15 @@ import 'updates.dart';
 import 'android_updates.dart';
 import 'title_source.dart';
 import 'title_page.dart';
+import 'chapter_list.dart';
+import 'download.dart';
 
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
 import 'reader.dart';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:sembast/sembast.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -248,7 +251,9 @@ class _BooksState extends State<Books> {
     if (item.source != null) {
       Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => TitlePage(shelf, item.id)),
+        MaterialPageRoute(
+          builder: (_) => TitlePage(shelf, item.id, widget.history),
+        ),
       );
       return;
     }
@@ -286,7 +291,9 @@ class _BooksState extends State<Books> {
       builder: (ctx) => AlertDialog(
         title: const Text('Убрать из библиотеки?'),
         content: Text(
-          '«${item.title}» исчезнет из списка. Оригинал и позиция чтения сохранятся.',
+          item.source == null
+              ? '«${item.title}» исчезнет из списка. Оригинал и позиция чтения сохранятся.'
+              : '«${item.title}» и скачанные главы будут удалены с устройства. Позиция чтения сохранится.',
         ),
         actions: [
           TextButton(
@@ -300,7 +307,18 @@ class _BooksState extends State<Books> {
         ],
       ),
     );
-    if (ok == true) await shelf.remove(item);
+    if (ok == true) {
+      if (item.source != null) {
+        final root = await bookFolder(item.id);
+        if (Transfer.active?.folder.parent.path == root.path) {
+          message('Сначала приостановите загрузку главы');
+          return;
+        }
+        if (await root.exists()) await root.delete(recursive: true);
+        await chapterCache.record(item.id).delete(shelf.db);
+      }
+      await shelf.remove(item);
+    }
   }
 
   final search = TextEditingController();
@@ -316,6 +334,39 @@ class _BooksState extends State<Books> {
   Widget resumeCard() {
     final id = widget.history.last;
     if (id == null) return const SizedBox.shrink();
+    if (id.startsWith('online/')) {
+      final item = shelf.items
+          .where(
+            (i) =>
+                id.startsWith('online/${i.id}/') &&
+                i.source != null &&
+                i.status != 'Прочитано',
+          )
+          .firstOrNull;
+      if (item == null) return const SizedBox.shrink();
+      return Card(
+        color: const Color(0xff183632),
+        margin: const EdgeInsets.only(bottom: 16),
+        child: ListTile(
+          leading: const Icon(Icons.menu_book_rounded, color: accent),
+          title: const Text(
+            'Продолжить чтение',
+            style: TextStyle(color: accent, fontWeight: FontWeight.bold),
+          ),
+          subtitle: Text(
+            '${item.title} · Стр. ${(widget.history.positions[id] ?? 0).floor() + 1}',
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) =>
+                  ChapterList(item, shelf, widget.history, resume: id),
+            ),
+          ),
+        ),
+      );
+    }
     final index = widget.chapters.indexWhere((c) => c.id == id);
     final file = shelf.items
         .where((i) => i.id == id && i.bytes != null && i.status != 'Прочитано')
@@ -819,7 +870,7 @@ class _LinkDialogState extends State<LinkDialog> {
             )
           else if (title != null)
             Text(
-              '${title!.site} · Загрузим обложку и описание. ${title!.chapter == null ? "" : "Сохраним главу в карточке. "}Чтение откроется на сайте.',
+              '${title!.site} · Загрузим обложку и описание. ${title!.chapter == null ? "" : "Сохраним главу в карточке. "}Доступные главы можно читать в DreamLib.',
             )
           else
             const Text('Ссылка откроется в браузере. Главы не скачиваются.'),

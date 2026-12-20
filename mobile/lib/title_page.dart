@@ -3,6 +3,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'shelf.dart';
 import 'title_source.dart';
+import 'chapter_list.dart';
+import 'library.dart';
 
 class BookCover extends StatelessWidget {
   final Item item;
@@ -42,7 +44,8 @@ class BookCover extends StatelessWidget {
 class TitlePage extends StatefulWidget {
   final Shelf shelf;
   final String id;
-  const TitlePage(this.shelf, this.id, {super.key});
+  final History history;
+  const TitlePage(this.shelf, this.id, this.history, {super.key});
   @override
   State<TitlePage> createState() => _TitlePageState();
 }
@@ -185,6 +188,17 @@ class _TitlePageState extends State<TitlePage> {
                   ),
                   const SizedBox(height: 18),
                   FilledButton.icon(
+                    onPressed: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) =>
+                            ChapterList(item, widget.shelf, widget.history),
+                      ),
+                    ),
+                    icon: const Icon(Icons.menu_book_rounded),
+                    label: const Text('Читать главы'),
+                  ),
+                  TextButton.icon(
                     onPressed: () => open(source.contents),
                     icon: const Icon(Icons.open_in_new, size: 18),
                     label: Text('Главы на ${source.site}'),
@@ -257,7 +271,7 @@ class _TitlePageState extends State<TitlePage> {
                   Text('Ссылки на главы', style: text.titleLarge),
                   const SizedBox(height: 8),
                   const Text(
-                    'Добавляйте ссылки через «Ссылка» в библиотеке. Чтение откроется на сайте.',
+                    'Нажмите на главу для чтения или на стрелку, чтобы открыть сайт.',
                     style: TextStyle(color: Colors.white70, height: 1.5),
                   ),
                   for (final uri in entries)
@@ -269,8 +283,22 @@ class _TitlePageState extends State<TitlePage> {
                             ? 'Первая глава'
                             : TitleSource.match(uri)!.chapter ?? 'Глава',
                       ),
-                      trailing: const Icon(Icons.open_in_new, size: 18),
-                      onTap: () => open(uri),
+                      trailing: IconButton(
+                        tooltip: 'На сайте',
+                        icon: const Icon(Icons.open_in_new, size: 18),
+                        onPressed: () => open(uri),
+                      ),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => ChapterList(
+                            item,
+                            widget.shelf,
+                            widget.history,
+                            requested: uri,
+                          ),
+                        ),
+                      ),
                     ),
                 ],
               ),

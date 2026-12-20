@@ -7,6 +7,7 @@ import 'package:image_size_getter/image_size_getter.dart' as img;
 import 'package:material_ui/material_ui.dart';
 
 import 'library.dart';
+import 'download.dart';
 import 'reading_options.dart';
 
 class Reader extends StatefulWidget {
@@ -14,8 +15,27 @@ class Reader extends StatefulWidget {
   final int index;
   final History history;
   final List<ArchiveFile>? files;
+  final Transfer? transfer;
+  final String? onlineBook;
+  final bool more;
   const Reader(this.chapters, this.index, this.history, {super.key})
-    : files = null;
+    : files = null,
+      transfer = null,
+      onlineBook = null,
+      more = false;
+  Reader.online(
+    String id,
+    String title,
+    String book,
+    Transfer data,
+    this.history, {
+    this.more = false,
+    super.key,
+  }) : files = null,
+       transfer = data,
+       onlineBook = book,
+       index = 0,
+       chapters = [Chapter(id, title, List.filled(data.pages.length, ''))];
   Reader.archive(
     String id,
     String title,
@@ -23,6 +43,9 @@ class Reader extends StatefulWidget {
     this.history, {
     super.key,
   }) : files = pages,
+       transfer = null,
+       onlineBook = null,
+       more = false,
        index = 0,
        chapters = [Chapter(id, title, pages.map((f) => f.name).toList())];
   @override
@@ -64,8 +87,9 @@ class StripLayout {
 class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
   Chapter get chapter => widget.chapters[widget.index];
   int get count => chapter.pages.length;
-  String get book => widget.files == null ? 'demo' : chapter.id;
-  bool get hasNext => widget.index + 1 < widget.chapters.length;
+  String get book =>
+      widget.onlineBook ?? (widget.files == null ? 'demo' : chapter.id);
+  bool get hasNext => widget.more || widget.index + 1 < widget.chapters.length;
   late ReadingOptions o = ReadingOptions.load(
     widget.history.settings,
     book,
@@ -77,6 +101,7 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
   );
   int get page => position.floor();
   late final ratios =
+      widget.transfer?.pages.map((p) => p.height / p.width).toList() ??
       widget.files?.map((f) {
         final size = img.ImageSizeGetter.getSizeResult(
           img.MemoryInput(f.content),
@@ -156,7 +181,9 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
   void finish() {
     stop();
     save();
-    if (hasNext) {
+    if (widget.transfer != null) {
+      Navigator.pop(context, widget.more);
+    } else if (hasNext) {
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(
@@ -312,7 +339,9 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
 
   Widget picture(int i) {
     final files = widget.files;
-    final image = files == null
+    final image = widget.transfer != null
+        ? OnlinePicture(widget.transfer!, i, key: ValueKey(i))
+        : files == null
         ? Image.asset(
             'assets/${chapter.pages[i]}',
             fit: BoxFit.contain,
@@ -465,12 +494,15 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
         appBar: visible
             ? AppBar(
                 title: Text(
-                  widget.files == null
+                  widget.files == null && widget.transfer == null
                       ? '${chapter.id}. ${chapter.name}'
                       : chapter.name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
+                actions: [
+                  if (widget.transfer != null) DownloadButton(widget.transfer!),
+                ],
               )
             : null,
         bottomNavigationBar: visible
