@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'feeds.dart';
+import 'title_source.dart';
 import 'android_subscriptions.dart';
 
 import 'package:archive/archive.dart';
@@ -83,18 +84,26 @@ class Item {
   final int count;
   final String status;
   final Feed? feed;
+  final Uint8List? cover;
+  final TitleInfo? info;
+  final List<Uri> chapters;
+  TitleSource? get source => link == null ? null : TitleSource.match(link!);
   const Item(
     this.id,
     this.title, {
     this.link,
     this.feed,
     this.bytes,
+    this.cover,
+    this.info,
+    this.chapters = const [],
     this.count = 0,
     this.status = 'В планах',
   });
-  bool matches(String query) => ('$title ${link?.host ?? 'CBZ'}')
-      .toLowerCase()
-      .contains(query.trim().toLowerCase());
+  bool matches(String query) =>
+      ('$title ${link?.host ?? 'CBZ'} ${info?.name ?? ''} ${info?.genres.join(' ') ?? ''}')
+          .toLowerCase()
+          .contains(query.trim().toLowerCase());
 }
 
 class Shelf extends ChangeNotifier {
@@ -139,6 +148,12 @@ class Shelf extends ChangeNotifier {
         v['title'] as String,
         link: v['url'] == null ? null : parseLink(v['url'] as String),
         bytes: (v['file'] as Blob?)?.bytes,
+        cover: (v['cover'] as Blob?)?.bytes,
+        info: v['info'] == null ? null : TitleInfo.fromMap(v['info'] as Map),
+        chapters: [
+          for (final link in (v['chapters'] as List? ?? const []))
+            parseLink(link as String),
+        ],
         count: v['count'] as int? ?? 0,
         status: v['status'] as String,
         feed: v['feed'] == null ? null : Feed.fromMap(v['feed'] as Map),
@@ -151,6 +166,7 @@ class Shelf extends ChangeNotifier {
     String title, {
     Uri? link,
     Uint8List? bytes,
+    Uint8List? cover,
     int count = 0,
   }) async {
     final id = sha256.convert(bytes ?? utf8.encode(link.toString())).toString();
@@ -162,10 +178,66 @@ class Shelf extends ChangeNotifier {
       'status': 'В планах',
       if (link != null) 'url': link.toString(),
       if (bytes != null) 'file': Blob(bytes),
+      if (cover != null) 'cover': Blob(cover),
       'count': count,
     });
     await reload();
     return added != null;
+  }
+
+  Future<Item?> saveTitle(
+    TitleSource source, {
+    String alias = '',
+    TitleInfo? info,
+    Uint8List? cover,
+    String? refreshId,
+  }) async {
+    final old = items
+        .where(
+          (i) => refreshId != null
+              ? i.id == refreshId
+              : i.source?.key == source.key,
+        )
+        .firstOrNull;
+    if (refreshId != null && old == null) return null;
+    final id = old?.id ?? source.key;
+    final record = store.record(id);
+    await db.transaction((tx) async {
+      final previous = await record.get(tx);
+      if (refreshId != null && previous == null) return;
+      final links = <String, String>{};
+      void remember(Uri? url) {
+        if (url == null || TitleSource.match(url)?.chapter == null) return;
+        links[url.path] = url.toString();
+      }
+
+      remember(old?.link);
+      for (final url in (previous?['chapters'] as List? ?? const [])) {
+        remember(parseLink(url));
+      }
+      remember(source.original);
+      final label = alias.trim().isNotEmpty
+          ? alias.trim()
+          : previous?['alias'] as String? ??
+                (old?.info == null &&
+                        old?.title != old?.link?.host &&
+                        old?.title != source.slug
+                    ? old?.title
+                    : null);
+      await record.put(tx, {
+        ...?previous,
+        'url': source.page.toString(),
+        'title': label ?? info?.name ?? old?.title ?? source.slug,
+        'alias': ?label,
+        'time': previous?['time'] ?? DateTime.now().millisecondsSinceEpoch,
+        'status': previous?['status'] ?? 'В планах',
+        'chapters': links.values.toList(),
+        if (info != null) 'info': info.toMap(),
+        if (cover != null) 'cover': Blob(cover),
+      });
+    });
+    await reload();
+    return items.where((i) => i.id == id).firstOrNull;
   }
 
   Future<void> status(Item item, String value) async {

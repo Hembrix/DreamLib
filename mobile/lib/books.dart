@@ -3,6 +3,8 @@ import 'dart:async';
 import 'feeds.dart';
 import 'updates.dart';
 import 'android_updates.dart';
+import 'title_source.dart';
+import 'title_page.dart';
 
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
@@ -39,6 +41,7 @@ class _BooksState extends State<Books> {
   final failed = <String>{};
   bool checking = false;
   bool active = true;
+  late bool grid = widget.history.settings?.getBool('library.grid') ?? true;
   @override
   void initState() {
     super.initState();
@@ -184,6 +187,7 @@ class _BooksState extends State<Books> {
           '',
         ),
         bytes: bytes,
+        cover: await thumbnail(pages.first.content),
         count: pages.length,
       ),
     );
@@ -195,6 +199,31 @@ class _BooksState extends State<Books> {
       builder: (_) => LinkDialog(initial),
     );
     if (data == null) return;
+    final title = TitleSource.match(data.$2);
+    if (title != null && data.$3) {
+      TitleInfo? info;
+      try {
+        info = await title.fetch();
+      } catch (_) {
+        // Keep a useful link even when the network or page is unavailable.
+      }
+      final item = await shelf.saveTitle(
+        title,
+        alias: data.$1,
+        info: info,
+        cover: await title.cover(info?.image),
+      );
+      if (!mounted || item == null) return;
+      setState(() {
+        tab = 0;
+        filter = 'Все';
+        query = '';
+        search.clear();
+      });
+      if (info == null) message('Карточка недоступна. Ссылка сохранена.');
+      await read(item);
+      return;
+    }
     final source = Webtoon.match(data.$2);
     if (source != null && data.$3) {
       try {
@@ -216,6 +245,13 @@ class _BooksState extends State<Books> {
   }
 
   Future<void> read(Item item) async {
+    if (item.source != null) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => TitlePage(shelf, item.id)),
+      );
+      return;
+    }
     if (item.feed != null) {
       Navigator.push(
         context,
@@ -333,20 +369,110 @@ class _BooksState extends State<Books> {
     );
   }
 
+  Widget coverGrid(List<Item> items) => LayoutBuilder(
+    builder: (context, box) {
+      final columns = (box.maxWidth / 158).floor().clamp(2, 5);
+      final width = (box.maxWidth - 14 * (columns - 1)) / columns;
+      final height = width / 0.7;
+      final scaler = MediaQuery.textScalerOf(context);
+      return GridView.builder(
+        shrinkWrap: true,
+        primary: false,
+        physics: const NeverScrollableScrollPhysics(),
+        padding: const EdgeInsets.only(bottom: 18),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns,
+          crossAxisSpacing: 14,
+          mainAxisSpacing: 18,
+          mainAxisExtent:
+              height + scaler.scale(15) * 2.8 + scaler.scale(12) * 1.6 + 14,
+        ),
+        itemCount: items.length,
+        itemBuilder: (context, index) {
+          final item = items[index];
+          final site =
+              item.source?.site ??
+              (item.feed != null ? 'WEBTOON' : item.link?.host ?? 'CBZ');
+          return InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: () => guard(() => read(item)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  height: height,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      BookCover(item),
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Material(
+                          color: Colors.black54,
+                          shape: const CircleBorder(),
+                          child: PopupMenuButton<String>(
+                            tooltip: 'Статус и удаление',
+                            icon: const Icon(Icons.more_vert, size: 20),
+                            onSelected: (v) => guard(() => change(item, v)),
+                            itemBuilder: (_) => [
+                              for (final s in [...statuses, 'Удалить'])
+                                PopupMenuItem(value: s, child: Text(s)),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if ((item.feed?.fresh ?? 0) > 0)
+                        Positioned(
+                          left: 8,
+                          bottom: 8,
+                          child: Badge.count(count: item.feed!.fresh),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  item.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15,
+                    height: 1.28,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '$site · ${item.status}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    },
+  );
+
   Widget tile(Item item) {
     final page = widget.history.positions[item.id]?.toInt();
     return Card(
       color: panel,
       margin: const EdgeInsets.only(bottom: 10),
       child: ListTile(
-        leading: Icon(
-          item.feed != null
-              ? Icons.rss_feed
-              : item.link == null
-              ? Icons.auto_stories_outlined
-              : Icons.open_in_new,
-          color: accent,
-        ),
+        leading: item.cover != null
+            ? SizedBox(width: 42, height: 56, child: BookCover(item))
+            : Icon(
+                item.feed != null
+                    ? Icons.rss_feed
+                    : item.link == null
+                    ? Icons.auto_stories_outlined
+                    : Icons.open_in_new,
+                color: accent,
+              ),
         title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text(
           item.feed != null
@@ -421,12 +547,36 @@ class _BooksState extends State<Books> {
                     ],
                   ),
                   const SizedBox(height: 24),
-                  Text(
-                    ['Библиотека', 'Каталог', 'Обновления'][tab],
-                    style: const TextStyle(
-                      fontSize: 30,
-                      fontWeight: FontWeight.w800,
-                    ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          ['Библиотека', 'Каталог', 'Обновления'][tab],
+                          style: const TextStyle(
+                            fontSize: 30,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      if (tab == 0)
+                        IconButton(
+                          tooltip: grid
+                              ? 'Показать списком'
+                              : 'Показать обложки',
+                          icon: Icon(
+                            grid
+                                ? Icons.view_list_outlined
+                                : Icons.grid_view_rounded,
+                          ),
+                          onPressed: () {
+                            setState(() => grid = !grid);
+                            widget.history.settings?.setBool(
+                              'library.grid',
+                              grid,
+                            );
+                          },
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 16),
                   if (tab == 2)
@@ -443,7 +593,7 @@ class _BooksState extends State<Books> {
                         onChanged: (v) => setState(() => query = v),
                         decoration: InputDecoration(
                           prefixIcon: const Icon(Icons.search),
-                          hintText: 'Название или сайт',
+                          hintText: 'Название, жанр или сайт',
                           filled: true,
                           fillColor: panel,
                           border: OutlineInputBorder(
@@ -481,7 +631,7 @@ class _BooksState extends State<Books> {
                       ),
                     ] else
                       const Text(
-                        'Вставьте ссылку на серию WEBTOON для подписки на RSS. Ссылки на другие площадки сохраняются как закладки.',
+                        'Вставьте ссылку на произведение или главу ReManga и MangaLib. Для WEBTOON доступны подписки на выпуски.',
                         style: TextStyle(height: 1.55),
                       ),
                     const SizedBox(height: 18),
@@ -511,7 +661,10 @@ class _BooksState extends State<Books> {
                         const Text(
                           'Ничего не найдено. Измените поиск или фильтр.',
                         ),
-                      for (final item in items) tile(item),
+                      if (grid && items.isNotEmpty)
+                        coverGrid(items)
+                      else
+                        for (final item in items) tile(item),
                     ] else ...[
                       Card(
                         color: panel,
@@ -529,7 +682,18 @@ class _BooksState extends State<Books> {
                           child: ListTile(
                             title: Text(pair.key),
                             subtitle: Text(pair.value),
-                            trailing: const Icon(Icons.open_in_new),
+                            trailing: pair.key == 'WEBTOON'
+                                ? const Icon(Icons.open_in_new)
+                                : TextButton(
+                                    onPressed: () => guard(
+                                      () => addLink(
+                                        pair.key == 'ReManga'
+                                            ? 'https://remanga.org/manga/%3C17.06.2026%3Egenius-mushroom-trainer/main'
+                                            : 'https://mangalib.me/ru/manga/2706--oemojisangjuui',
+                                      ),
+                                    ),
+                                    child: const Text('Пример'),
+                                  ),
                             onTap: () => guard(
                               () => external(Uri.https(pair.value, '/')),
                             ),
@@ -611,6 +775,8 @@ class _LinkDialogState extends State<LinkDialog> {
   late String url = widget.initial;
   String name = '';
   bool subscribe = true;
+  TitleSource? get title =>
+      TitleSource.match(Uri.tryParse(url.trim()) ?? Uri());
   bool get available =>
       Webtoon.match(Uri.tryParse(url.trim()) ?? Uri()) != null;
   String? error;
@@ -651,6 +817,10 @@ class _LinkDialogState extends State<LinkDialog> {
               value: subscribe,
               onChanged: (v) => setState(() => subscribe = v),
             )
+          else if (title != null)
+            Text(
+              '${title!.site} · Загрузим обложку и описание. ${title!.chapter == null ? "" : "Сохраним главу в карточке. "}Чтение откроется на сайте.',
+            )
           else
             const Text('Ссылка откроется в браузере. Главы не скачиваются.'),
         ],
@@ -667,13 +837,19 @@ class _LinkDialogState extends State<LinkDialog> {
             Navigator.pop(context, (
               name,
               parseLink(url),
-              available && subscribe,
+              title != null || available && subscribe,
             ));
           } on FormatException catch (e) {
             setState(() => error = e.message);
           }
         },
-        child: Text(available && subscribe ? 'Подписаться' : 'Сохранить'),
+        child: Text(
+          title != null
+              ? 'Добавить'
+              : available && subscribe
+              ? 'Подписаться'
+              : 'Сохранить',
+        ),
       ),
     ],
   );
