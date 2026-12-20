@@ -1,4 +1,5 @@
 import 'reader.dart';
+import 'android_updates.dart';
 
 import 'dart:math';
 
@@ -14,6 +15,11 @@ const surface = Color(0xff1a2030);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await startAndroid();
+  } catch (e) {
+    debugPrint("Android background service unavailable: $e");
+  }
   final chapters = chaptersFromHtml(
     await rootBundle.loadString('assets/index.html'),
   );
@@ -40,7 +46,7 @@ class DreamLib extends StatelessWidget {
     ),
     home: shelf == null
         ? Library(chapters, history)
-        : Books(shelf!, history, Library(chapters, history)),
+        : Books(shelf!, history, Library(chapters, history), chapters),
   );
 }
 

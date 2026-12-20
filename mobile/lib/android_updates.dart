@@ -1,0 +1,188 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:workmanager/workmanager.dart';
+
+import 'android_subscriptions.dart';
+import 'feeds.dart';
+
+const job = 'dreamlib.rss';
+const backgroundKey = 'rss.background';
+const alertsKey = 'rss.alerts';
+const period = Duration(hours: 6);
+final notificationOpen = ValueNotifier(false);
+
+Future<void> initAlerts({bool foreground = false}) async {
+  final plugin = FlutterLocalNotificationsPlugin();
+  await plugin.initialize(
+    settings: const InitializationSettings(
+      android: AndroidInitializationSettings('ic_book'),
+    ),
+    onDidReceiveNotificationResponse: foreground
+        ? (_) => notificationOpen.value = true
+        : null,
+  );
+  if (foreground) {
+    final launch = await plugin.getNotificationAppLaunchDetails();
+    if (launch?.didNotificationLaunchApp == true) notificationOpen.value = true;
+  }
+}
+
+Future<void> scheduleChecks(bool enabled) async {
+  if (enabled) {
+    await Workmanager().registerPeriodicTask(
+      job,
+      job,
+      existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
+      frequency: period,
+      initialDelay: period,
+      constraints: Constraints(networkType: NetworkType.connected),
+    );
+  } else {
+    await Workmanager().cancelByUniqueName(job);
+  }
+}
+
+Future<void> startAndroid() async {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+  await Workmanager().initialize(callbackDispatcher);
+  await initAlerts(foreground: true);
+  if (await SharedPreferencesAsync().getBool(backgroundKey) == true) {
+    await scheduleChecks(true);
+  }
+}
+
+Future<int> syncDue(
+  AndroidSubscriptions store,
+  DateTime now, {
+  SeriesSource? Function(Uri) resolve = Webtoon.match,
+}) async {
+  var added = 0;
+  for (final row in await store.rows()) {
+    final old = Feed.fromMap(row['feed'] as Map);
+    if (now.difference(old.checked) < period) continue;
+    final source = resolve(Uri.parse(row['url'] as String));
+    if (source == null || source.key != row['id']) continue;
+    try {
+      final update = await source.fetch();
+      added += await store.edit(source.key, (current) => update.merge(current));
+    } catch (_) {
+      // A broken source must not prevent checking other series.
+      continue;
+    }
+  }
+  return added;
+}
+
+@pragma('vm:entry-point')
+void callbackDispatcher() {
+  Workmanager().executeTask((task, input) async {
+    if (task != job) return true;
+    final prefs = SharedPreferencesAsync();
+    if (await prefs.getBool(backgroundKey) != true) return true;
+    final store = await AndroidSubscriptions.open();
+    final count = await syncDue(store, DateTime.now());
+    if (count > 0 &&
+        await prefs.getBool(backgroundKey) == true &&
+        await prefs.getBool(alertsKey) == true) {
+      await initAlerts();
+      await FlutterLocalNotificationsPlugin().show(
+        id: 1,
+        title: 'Новые выпуски в DreamLib',
+        body: 'Найдено выпусков: $count. Открыть обновления',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'new_chapters',
+            'Новые выпуски',
+            channelDescription: 'Обновления ваших подписок',
+            icon: 'ic_book',
+          ),
+        ),
+      );
+    }
+    return true;
+  });
+}
+
+class AndroidControls extends StatefulWidget {
+  const AndroidControls({super.key});
+  @override
+  State<AndroidControls> createState() => _AndroidControlsState();
+}
+
+class _AndroidControlsState extends State<AndroidControls> {
+  final prefs = SharedPreferencesAsync();
+  bool busy = true, background = false, alerts = false;
+  String? warning;
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    background = await prefs.getBool(backgroundKey) ?? false;
+    alerts = await prefs.getBool(alertsKey) ?? false;
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> change(bool value, {bool notifications = false}) async {
+    setState(() {
+      busy = true;
+      warning = null;
+    });
+    try {
+      if (notifications) {
+        if (value) {
+          final plugin = FlutterLocalNotificationsPlugin()
+              .resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin
+              >();
+          if (await plugin?.requestNotificationsPermission() != true) {
+            warning = 'Уведомления выключены в Android. Новые выпуски останутся в приложении.';
+            value = false;
+          }
+        }
+        await prefs.setBool(alertsKey, value);
+        alerts = value;
+      } else {
+        await scheduleChecks(value);
+        await prefs.setBool(backgroundKey, value);
+        background = value;
+        if (!value) {
+          await prefs.setBool(alertsKey, false);
+          alerts = false;
+        }
+      }
+    } catch (_) {
+      warning = 'Не удалось изменить настройку. Попробуйте ещё раз.';
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Проверять в фоне'),
+        subtitle: const Text(
+          'Примерно раз в 6 часов при наличии сети. Время запуска выбирает Android.',
+        ),
+        value: background,
+        onChanged: busy ? null : (v) => change(v),
+      ),
+      if (background)
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Уведомлять о новых выпусках'),
+          value: alerts,
+          onChanged: busy ? null : (v) => change(v, notifications: true),
+        ),
+      if (warning != null) Text(warning!),
+      const Divider(),
+    ],
+  );
+}

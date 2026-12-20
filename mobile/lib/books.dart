@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'feeds.dart';
 import 'updates.dart';
+import 'android_updates.dart';
 
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
@@ -22,7 +23,8 @@ class Books extends StatefulWidget {
   final Shelf shelf;
   final History history;
   final Widget demo;
-  const Books(this.shelf, this.history, this.demo, {super.key});
+  final List<Chapter> chapters;
+  const Books(this.shelf, this.history, this.demo, this.chapters, {super.key});
   @override
   State<Books> createState() => _BooksState();
 }
@@ -40,10 +42,11 @@ class _BooksState extends State<Books> {
   @override
   void initState() {
     super.initState();
+    notificationOpen.addListener(showUpdates);
     life = AppLifecycleListener(
       onResume: () {
         active = true;
-        check();
+        resume();
       },
       onInactive: () => active = false,
     );
@@ -51,8 +54,24 @@ class _BooksState extends State<Books> {
       if (active) check();
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) check();
+      if (mounted) {
+        showUpdates();
+        check();
+      }
     });
+  }
+
+  Future<void> resume() async {
+    if (shelf.subscriptions != null) await shelf.reload();
+    if (mounted) await check();
+  }
+
+  void showUpdates() {
+    if (!notificationOpen.value || !mounted) return;
+    notificationOpen.value = false;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    setState(() => tab = 2);
+    unawaited(shelf.reload());
   }
 
   Future<void> check({bool manual = false}) async {
@@ -251,10 +270,67 @@ class _BooksState extends State<Books> {
   final search = TextEditingController();
   @override
   void dispose() {
+    notificationOpen.removeListener(showUpdates);
     life.dispose();
     timer.cancel();
     search.dispose();
     super.dispose();
+  }
+
+  Widget resumeCard() {
+    final id = widget.history.last;
+    if (id == null) return const SizedBox.shrink();
+    final index = widget.chapters.indexWhere((c) => c.id == id);
+    final file = shelf.items
+        .where((i) => i.id == id && i.bytes != null && i.status != 'Прочитано')
+        .firstOrNull;
+    if (index < 0 && file == null) return const SizedBox.shrink();
+    final total = file?.count ?? widget.chapters[index].pages.length;
+    final current = (widget.history.positions[id] ?? 0).floor() + 1;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Material(
+        color: const Color(0xff183632),
+        borderRadius: BorderRadius.circular(18),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () {
+            if (file != null) {
+              guard(() => read(file));
+              return;
+            }
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => Reader(widget.chapters, index, widget.history),
+              ),
+            );
+          },
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.menu_book_rounded, color: accent),
+                title: const Text(
+                  'Продолжить чтение',
+                  style: TextStyle(color: accent, fontWeight: FontWeight.bold),
+                ),
+                subtitle: Text(
+                  '${file?.title ?? "Море огней · гл. $id"} · $current / $total',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right),
+              ),
+              LinearProgressIndicator(
+                value: current / total,
+                minHeight: 3,
+                color: accent,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Widget tile(Item item) {
@@ -361,6 +437,7 @@ class _BooksState extends State<Books> {
                     )
                   else ...[
                     if (tab == 0) ...[
+                      if (query.isEmpty && filter == 'Все') resumeCard(),
                       TextField(
                         controller: search,
                         onChanged: (v) => setState(() => query = v),

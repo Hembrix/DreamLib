@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'feeds.dart';
+import 'android_subscriptions.dart';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
@@ -98,14 +99,26 @@ class Item {
 
 class Shelf extends ChangeNotifier {
   final Database db;
-  Shelf(this.db);
+  final AndroidSubscriptions? subscriptions;
+  Shelf(this.db, {this.subscriptions});
   final store = stringMapStoreFactory.store('books');
   List<Item> items = [];
   static Future<Shelf> open() async {
     final db = kIsWeb
         ? await databaseFactoryWeb.openDatabase('dreamlib-books')
         : await nativeDatabase((await getApplicationSupportDirectory()).path);
-    final shelf = Shelf(db);
+    final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final shelf = Shelf(
+      db,
+      subscriptions: android ? await AndroidSubscriptions.open() : null,
+    );
+    if (android) {
+      for (final r in await shelf.store.find(db)) {
+        if (r.value['feed'] == null) continue;
+        await shelf.subscriptions!.add(r.key, r.value);
+        await shelf.store.record(r.key).delete(db);
+      }
+    }
     await shelf.reload();
     return shelf;
   }
@@ -115,10 +128,14 @@ class Shelf extends ChangeNotifier {
       db,
       finder: Finder(sortOrders: [SortOrder('time', false)]),
     );
-    items = records.map((r) {
-      final v = r.value;
+    final rows = [
+      for (final r in records) {...r.value, "id": r.key},
+      if (subscriptions != null) ...await subscriptions!.rows(),
+    ];
+    rows.sort((a, b) => (b["time"] as int).compareTo(a["time"] as int));
+    items = rows.map((v) {
       return Item(
-        r.key,
+        v["id"] as String,
         v['title'] as String,
         link: v['url'] == null ? null : parseLink(v['url'] as String),
         bytes: (v['file'] as Blob?)?.bytes,
@@ -152,30 +169,49 @@ class Shelf extends ChangeNotifier {
   }
 
   Future<void> status(Item item, String value) async {
-    await store.record(item.id).update(db, {'status': value});
+    if (item.feed != null && subscriptions != null) {
+      await subscriptions!.status(item.id, value);
+    } else {
+      await store.record(item.id).update(db, {'status': value});
+    }
     await reload();
   }
 
   Future<void> remove(Item item) async {
-    await store.record(item.id).delete(db);
+    if (item.feed != null && subscriptions != null) {
+      await subscriptions!.remove(item.id);
+    } else {
+      await store.record(item.id).delete(db);
+    }
     await reload();
   }
 
   Future<bool> subscribe(SeriesSource source, String alias) async {
     if (items.any((i) => i.id == source.key)) return false;
     final feed = await source.fetch();
-    final added = await store.record(source.key).add(db, {
+    final row = <String, Object>{
       'title': alias.trim().isEmpty ? feed.title : alias.trim(),
       'time': DateTime.now().millisecondsSinceEpoch,
       'status': 'В планах',
       'url': source.series.toString(),
       'feed': feed.toMap(),
-    });
+    };
+    if (subscriptions != null) {
+      final added = await subscriptions!.add(source.key, row);
+      await reload();
+      return added;
+    }
+    final added = await store.record(source.key).add(db, row);
     await reload();
     return added != null;
   }
 
   Future<void> _editFeed(String key, Feed Function(Feed) edit) async {
+    if (subscriptions != null) {
+      await subscriptions!.edit(key, edit);
+      await reload();
+      return;
+    }
     final record = store.record(key);
     await db.transaction((txn) async {
       final row = await record.get(txn);

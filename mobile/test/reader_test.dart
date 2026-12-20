@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:dreamlib/library.dart';
 import 'package:dreamlib/main.dart';
+import 'package:dreamlib/shelf.dart';
+import 'package:sembast/sembast_memory.dart' as memory;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -94,5 +96,36 @@ void main() {
     await tester.pumpAndSettle();
     expect(history.last, '2');
     expect(find.text('2. Ответ'), findsOneWidget);
+  });
+  testWidgets('Resume directly from library and jump to a valid page', (
+    tester,
+  ) async {
+    final chapters = chaptersFromHtml(
+      File('assets/index.html').readAsStringSync(),
+    );
+    final history = History((_, _) async {})
+      ..last = '1'
+      ..positions['1'] = 1.5;
+    final db = await tester.runAsync(
+      () => memory.databaseFactoryMemory.openDatabase('reader'),
+    );
+    addTearDown(db!.close);
+    await tester.pumpWidget(DreamLib(chapters, history, shelf: Shelf(db)));
+    await tester.tap(find.text('Продолжить чтение'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('2 / 6'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '99');
+    await tester.tap(find.text('Перейти'));
+    await tester.pumpAndSettle();
+    expect(find.text('Введите число от 1 до 6'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '4');
+    await tester.tap(find.text('Перейти'));
+    await tester.pumpAndSettle();
+    expect(find.text('4 / 6'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(history.positions['1'], closeTo(3, 0.001));
+    await tester.pumpWidget(const SizedBox());
   });
 }

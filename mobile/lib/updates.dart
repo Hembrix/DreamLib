@@ -3,6 +3,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'feeds.dart';
 import 'shelf.dart';
+import 'android_updates.dart';
 
 String lastCheck(Feed feed) {
   final t = feed.checked.toLocal();
@@ -131,6 +132,7 @@ class Updates extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (shelf.subscriptions != null) const AndroidControls(),
         if (books.isEmpty)
           const Text(
             'Добавьте серию WEBTOON в каталоге. Здесь появятся выпуски, вышедшие после подписки.',

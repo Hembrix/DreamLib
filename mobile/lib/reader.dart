@@ -169,6 +169,49 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
     }
   }
 
+  Future<void> jumpDialog() async {
+    String number = "";
+    String? error;
+    final target = await showDialog<int>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (_, redraw) {
+          void submit() {
+            final n = int.tryParse(number.trim());
+            if (n == null || n < 1 || n > count) {
+              redraw(() => error = 'Введите число от 1 до $count');
+              return;
+            }
+            Navigator.pop(ctx, n - 1);
+          }
+
+          return AlertDialog(
+            title: const Text('Перейти к странице'),
+            content: TextField(
+              onChanged: (v) => number = v,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(
+                labelText: 'Номер от 1 до $count',
+                errorText: error,
+              ),
+              onSubmitted: (_) => submit(),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Отмена'),
+              ),
+              FilledButton(onPressed: submit, child: const Text('Перейти')),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (mounted && target != null) go(target);
+  }
+
   void go(int target) {
     stop();
     if (target < 0 || target >= count) return;
@@ -384,7 +427,11 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
           onPressed: page == 0 ? null : () => go(page - 1),
           icon: Icon(reverse ? Icons.chevron_right : Icons.chevron_left),
         ),
-        if (o.number) Text('${page + 1} / $count'),
+        if (o.number)
+          TextButton(
+            onPressed: jumpDialog,
+            child: Text('${page + 1} / $count'),
+          ),
         IconButton(
           tooltip: 'Следующая страница',
           onPressed: page + 1 < count ? () => go(page + 1) : null,
