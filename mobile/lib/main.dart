@@ -1,4 +1,5 @@
 import 'reader.dart';
+import 'style.dart';
 import 'android_updates.dart';
 
 import 'dart:math';
@@ -9,9 +10,6 @@ import 'package:material_ui/material_ui.dart';
 import 'library.dart';
 import 'books.dart';
 import 'shelf.dart';
-
-const mint = Color(0xffa6ecd6);
-const surface = Color(0xff1a2030);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -36,14 +34,7 @@ class DreamLib extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
     title: 'DreamLib',
     debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-      brightness: Brightness.dark,
-      scaffoldBackgroundColor: const Color(0xff101420),
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: mint,
-        brightness: Brightness.dark,
-      ).copyWith(primary: mint),
-    ),
+    theme: dreamTheme(),
     home: shelf == null
         ? Library(chapters, history)
         : Books(shelf!, history, Library(chapters, history), chapters),
@@ -78,24 +69,25 @@ class Library extends StatelessWidget {
                     fit: BoxFit.cover,
                     alignment: const Alignment(0, -0.1),
                   ),
-                  const DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [Colors.transparent, Color(0xec101420)],
-                      ),
-                    ),
-                  ),
                   const Positioned(
                     left: 22,
                     bottom: 22,
                     right: 12,
-                    child: Text(
-                      'Море огней',
-                      style: TextStyle(
-                        fontSize: 32,
-                        fontWeight: FontWeight.w800,
+                    child: Material(
+                      color: background,
+                      borderRadius: radius,
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          vertical: 10,
+                          horizontal: 16,
+                        ),
+                        child: Text(
+                          'Море огней',
+                          style: TextStyle(
+                            fontSize: 26,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -137,7 +129,7 @@ class Library extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
                   child: Material(
-                    color: surface,
+                    color: panel,
                     borderRadius: BorderRadius.circular(16),
                     child: ListTile(
                       onTap: () => read(i),
@@ -159,7 +151,7 @@ class Library extends StatelessWidget {
                         history.positions.containsKey(c.id)
                             ? 'Кадр ${history.positions[c.id]!.floor() + 1} из ${c.pages.length}'
                             : '${c.pages.length} кадров',
-                        style: const TextStyle(color: mint),
+                        style: const TextStyle(color: accent),
                       ),
                       trailing: const Icon(Icons.chevron_right),
                     ),
@@ -177,7 +169,7 @@ class Library extends StatelessWidget {
                     Row(
                       children: [
                         if (Navigator.canPop(context)) const BackButton(),
-                        const Icon(Icons.auto_stories_rounded, color: mint),
+                        const Icon(Icons.auto_stories_rounded, color: accent),
                         SizedBox(width: 10),
                         Text(
                           'DreamLib',
@@ -187,7 +179,7 @@ class Library extends StatelessWidget {
                           ),
                         ),
                         Spacer(),
-                        Icon(Icons.offline_pin_outlined, color: mint),
+                        Icon(Icons.offline_pin_outlined, color: accent),
                       ],
                     ),
                     const SizedBox(height: 24),

@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,10 +6,12 @@ import 'package:sembast/sembast.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'download.dart';
+import 'download_queue.dart';
 import 'library.dart';
 import 'online.dart';
 import 'reader.dart';
 import 'shelf.dart';
+import 'style.dart';
 
 final chapterCache = stringMapStoreFactory.store('chapter_cache');
 
@@ -20,12 +21,16 @@ class ChapterList extends StatefulWidget {
   final History history;
   final String? resume;
   final Uri? requested;
+  final bool offlineOnly;
+  final String? initialBranch;
   const ChapterList(
     this.item,
     this.shelf,
     this.history, {
     this.resume,
     this.requested,
+    this.offlineOnly = false,
+    this.initialBranch,
     super.key,
   });
   @override
@@ -40,31 +45,38 @@ class _ChapterListState extends State<ChapterList> {
   late final root = bookFolder(book.id);
   Map<String, String> teams = {};
   final lists = <String, List<EpisodeRef>>{};
+  final checked = <String, int>{};
+  bool get following => widget.shelf.watchedBook(book.id)?.branch == selection;
   String selection = '', query = '';
-  bool busy = true, descending = false, offline = false;
+  bool busy = true, descending = false, selecting = false;
+  late bool offline = widget.offlineOnly;
+  final selected = <int>{};
+  DownloadQueue get queue => widget.shelf.queue;
+  DownloadJob job(EpisodeRef row) =>
+      DownloadJob(book.id, book.title, source, row);
   String? warning;
   final saved = <int>{}, partial = <int>{};
   final scroll = ScrollController();
-  String? folderPath;
+  int revision = 0;
   List<EpisodeRef> get current => lists[selection] ?? const [];
 
   @override
   void initState() {
     super.initState();
-    Transfer.changes.addListener(changed);
+    queue.addListener(changed);
     init();
   }
 
   @override
   void dispose() {
-    Transfer.changes.removeListener(changed);
+    queue.removeListener(changed);
     scroll.dispose();
     super.dispose();
   }
 
   void changed() {
     if (!mounted) return;
-    if (Transfer.active == null) {
+    if (queue.current == null) {
       scan();
     } else {
       setState(() {});
@@ -72,23 +84,25 @@ class _ChapterListState extends State<ChapterList> {
   }
 
   Future<void> scan() async {
+    final scanId = ++revision;
     final folder = await root;
-    folderPath = folder.path;
     final completed = <int>{}, incomplete = <int>{};
     if (await folder.exists()) {
       await for (final d in folder.list(followLinks: false)) {
+        if (!mounted || scanId != revision) return;
         final id = int.tryParse(
           d.uri.pathSegments.where((s) => s.isNotEmpty).last,
         );
         if (d is! Directory || id == null) continue;
-        if (await File('${d.path}/done').exists()) {
+        if (saved.contains(id) && await File('${d.path}/done').exists() ||
+            await Transfer.saved(d) != null) {
           completed.add(id);
         } else {
           incomplete.add(id);
         }
       }
     }
-    if (mounted) {
+    if (mounted && scanId == revision) {
       setState(() {
         saved
           ..clear()
@@ -105,6 +119,9 @@ class _ChapterListState extends State<ChapterList> {
       await scan();
       final row = await record.get(widget.shelf.db);
       if (row != null) {
+        checked.addAll(
+          Map<String, int>.from(row['checked'] as Map? ?? const {}),
+        );
         teams = Map<String, String>.from(row['teams'] as Map);
         selection = row['selection'] as String;
         final data = jsonDecode(row['lists'] as String) as Map;
@@ -113,6 +130,24 @@ class _ChapterListState extends State<ChapterList> {
         }
       }
       if (!mounted) return;
+      final watch = widget.shelf.watchedBook(book.id);
+      if (watch != null &&
+          watch.checked.millisecondsSinceEpoch > (checked[watch.branch] ?? 0)) {
+        lists[watch.branch] = retainLocal(watch.branch, watch.entries);
+        teams[watch.branch] = watch.team;
+        checked[watch.branch] = watch.checked.millisecondsSinceEpoch;
+        await persist();
+      }
+      if (!mounted) return;
+      if (widget.initialBranch != null &&
+          lists.containsKey(widget.initialBranch)) {
+        selection = widget.initialBranch!;
+      }
+      if (offline && !current.any(stored)) {
+        selection =
+            lists.entries.where((l) => l.value.any(stored)).firstOrNull?.key ??
+            selection;
+      }
       if (current.isEmpty) {
         await refresh();
       } else {
@@ -156,11 +191,78 @@ class _ChapterListState extends State<ChapterList> {
     await record.put(widget.shelf.db, {
       'teams': teams,
       'selection': selection,
+      'checked': checked,
       'lists': jsonEncode({
         for (final e in lists.entries)
           e.key: [for (final row in e.value) row.pack()],
       }),
     });
+  }
+
+  bool stored(EpisodeRef e) => saved.contains(e.id) || partial.contains(e.id);
+  List<EpisodeRef> retainLocal(String branch, List<EpisodeRef> fresh) {
+    final keys = fresh.map((e) => e.id).toSet();
+    return [
+      ...fresh,
+      for (final e in lists[branch] ?? const <EpisodeRef>[])
+        if (!keys.contains(e.id) &&
+            (stored(e) || queue.find(e.positionKey(book.id)) != null))
+          e,
+    ];
+  }
+
+  Future<void> toggleFollow() async {
+    final service = widget.shelf.watch;
+    if (service == null || busy || current.isEmpty) return;
+    final old = widget.shelf.watchedBook(book.id);
+    final remove = following;
+    if (old != null) {
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(
+            remove ? 'Перестать следить за главами?' : 'Сменить перевод?',
+          ),
+          content: Text(
+            remove ? 'Книга и загрузки останутся в библиотеке.' : 'Будем проверять только выбранный перевод. Отметки новых глав прошлого перевода сбросятся.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(remove ? 'Отписаться' : 'Сменить'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || accepted != true) return;
+    }
+    setState(() => busy = true);
+    try {
+      if (remove) {
+        await service.unfollow(book.id);
+      } else {
+        await service.follow(
+          book.id,
+          book.title,
+          source,
+          selection,
+          teams[selection] ?? source.site,
+          current,
+        );
+      }
+      await widget.shelf.reloadWatched();
+      notify(
+        remove ? 'Подписка отключена' : 'Новые главы появятся в «Обновлениях»',
+      );
+    } catch (_) {
+      notify('Не удалось изменить подписку');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
   }
 
   Future<void> refresh([String? choice]) async {
@@ -180,7 +282,8 @@ class _ChapterListState extends State<ChapterList> {
                 : available.keys.first);
         final loaded = await api.chapters(id);
         if (loaded.isEmpty) throw invalidChapter;
-        lists[id] = loaded;
+        lists[id] = retainLocal(id, loaded);
+        checked[id] = DateTime.now().millisecondsSinceEpoch;
         teams = {...teams, ...available};
         selection = id;
       } else {
@@ -196,6 +299,13 @@ class _ChapterListState extends State<ChapterList> {
               : r.team;
         }
         if (groups.isEmpty) throw invalidChapter;
+        for (final key in {...lists.keys, ...groups.keys}) {
+          final combined = retainLocal(key, groups[key] ?? []);
+          if (combined.isEmpty) continue;
+          groups[key] = combined;
+          names[key] ??= teams[key] ?? 'Перевод $key';
+          checked[key] = DateTime.now().millisecondsSinceEpoch;
+        }
         lists
           ..clear()
           ..addAll(groups);
@@ -241,7 +351,38 @@ class _ChapterListState extends State<ChapterList> {
   Future<Directory> location(EpisodeRef entry) async =>
       Directory('${(await root).path}/${entry.id}');
 
-  Future<void> open(EpisodeRef entry, {bool download = false}) async {
+  Future<void> addToQueue(Iterable<EpisodeRef> rows) async {
+    final chosen = rows
+        .where((r) => !saved.contains(r.id) && !r.locked)
+        .map(job)
+        .toList();
+    try {
+      final n = await queue.enqueue(chosen);
+      if (!mounted) return;
+      setState(() {
+        selecting = false;
+        selected.clear();
+      });
+      notify(n == 0 ? 'Эти главы уже добавлены' : 'Добавлено в очередь: $n');
+    } catch (_) {
+      notify('Не удалось сохранить очередь');
+    }
+  }
+
+  void select(EpisodeRef r) {
+    if (busy ||
+        r.locked ||
+        saved.contains(r.id) ||
+        queue.find(r.positionKey(book.id)) != null) {
+      return;
+    }
+    setState(() {
+      selecting = true;
+      if (!selected.add(r.id)) selected.remove(r.id);
+    });
+  }
+
+  Future<void> open(EpisodeRef entry) async {
     if (busy) return;
     if (entry.locked) {
       await web(entry.link(source));
@@ -252,24 +393,18 @@ class _ChapterListState extends State<ChapterList> {
       var index = current.indexOf(entry);
       while (mounted && index >= 0 && index < current.length) {
         final row = current[index];
-        final folder = await location(row);
-        final active = Transfer.active;
-        var data = active?.folder.path == folder.path
-            ? active
-            : await Transfer.saved(folder);
-        if (data == null) {
-          data = Transfer(folder, await api.pages(row), source.page.origin);
-          await data.restore();
+        Transfer chapter;
+        try {
+          chapter = await queue.open(job(row));
+        } catch (_) {
+          final prefix = await Transfer.saved(
+            await location(row),
+            allowPartial: true,
+          );
+          if (prefix == null) rethrow;
+          chapter = prefix;
         }
         if (!mounted) return;
-        if (download && !data.complete && !data.running) {
-          if (Transfer.active != null) {
-            notify('Сначала завершите текущую загрузку');
-            return;
-          }
-          unawaited(data.start());
-        }
-        download = false;
         if (book.status == 'В планах') {
           final latest = widget.shelf.items
               .where((i) => i.id == book.id)
@@ -279,7 +414,23 @@ class _ChapterListState extends State<ChapterList> {
           }
         }
         if (!mounted) return;
-        final chapter = data;
+        if (following) {
+          try {
+            await widget.shelf.watch?.mark(book.id, row.id);
+            await widget.shelf.reloadWatched();
+          } catch (_) {
+            notify('Не удалось сохранить отметку о прочтении');
+          }
+        }
+        if (!mounted) return;
+        if (!chapter.prefix) {
+          await widget.history.settings?.setStringList('reader.lastOnline', [
+            row.positionKey(book.id),
+            row.number,
+            chapter.pages.length.toString(),
+          ]);
+        }
+        if (!mounted) return;
         final next = await Navigator.push<bool>(
           context,
           MaterialPageRoute(
@@ -289,10 +440,16 @@ class _ChapterListState extends State<ChapterList> {
               book.id,
               chapter,
               widget.history,
-              more: index + 1 < current.length && !current[index + 1].locked,
+              more:
+                  !chapter.prefix &&
+                  index + 1 < current.length &&
+                  !current[index + 1].locked,
             ),
           ),
         );
+        if (chapter.failed && !chapter.running && !chapter.queued) {
+          queue.forget(row.positionKey(book.id));
+        }
         if (next != true) break;
         index++;
       }
@@ -326,6 +483,10 @@ class _ChapterListState extends State<ChapterList> {
       ),
     );
     if (ok == true && await folder.exists()) {
+      if (queue.current?.key == row.positionKey(book.id)) return;
+      final scheduled = queue.find(row.positionKey(book.id));
+      if (scheduled != null) await queue.cancel(scheduled);
+      queue.forget(row.positionKey(book.id));
       await folder.delete(recursive: true);
       await scan();
     }
@@ -336,15 +497,21 @@ class _ChapterListState extends State<ChapterList> {
     final position = widget.history.positions[id];
     final local = saved.contains(entry.id);
     final started = partial.contains(entry.id);
-    final active = Transfer.active;
-    final pending =
-        active != null && active.folder.path == '$folderPath/${entry.id}';
+    final active = queue.transfer;
+    final scheduled = queue.find(id);
+    final pending = queue.current?.key == id;
     final detail = [
       if (entry.name.isNotEmpty) entry.name,
       if (entry.team.isNotEmpty) entry.team,
       if (position != null) 'Стр. ${position.floor() + 1}',
-      if (pending)
+      if (pending && active != null)
         'Загрузка ${active.ready}/${active.pages.length}'
+      else if (scheduled != null)
+        scheduled.failed
+            ? 'Ошибка загрузки'
+            : scheduled.paused || queue.stopped
+            ? 'На паузе'
+            : 'В очереди'
       else if (local)
         'Офлайн'
       else if (started)
@@ -352,48 +519,82 @@ class _ChapterListState extends State<ChapterList> {
       if (entry.locked) 'На сайте',
     ].join(' · ');
     return ListTile(
-      leading: Icon(
-        entry.locked
-            ? Icons.lock_outline
-            : local
-            ? Icons.offline_pin_outlined
-            : position != null
-            ? Icons.bookmark
-            : Icons.menu_book_outlined,
-        color: local || position != null
-            ? Theme.of(context).colorScheme.primary
-            : null,
-      ),
+      selected: selected.contains(entry.id),
+      leading: selecting
+          ? Checkbox(
+              value: selected.contains(entry.id),
+              onChanged: entry.locked || local || scheduled != null
+                  ? null
+                  : (_) => select(entry),
+            )
+          : Icon(
+              entry.locked
+                  ? Icons.lock_outline
+                  : local
+                  ? Icons.offline_pin_outlined
+                  : position != null
+                  ? Icons.bookmark
+                  : Icons.menu_book_outlined,
+              color: local || position != null
+                  ? Theme.of(context).colorScheme.primary
+                  : null,
+            ),
       title: Text(entry.label),
       subtitle: detail.isEmpty
           ? null
           : Text(detail, maxLines: 2, overflow: TextOverflow.ellipsis),
-      onTap: busy ? null : () => open(entry),
-      trailing: PopupMenuButton<String>(
-        tooltip: 'Действия с главой',
-        enabled: !busy,
-        itemBuilder: (_) => [
-          if (!entry.locked && !local && !pending)
-            PopupMenuItem(
-              value: 'download',
-              child: Text(started ? 'Продолжить загрузку' : 'Скачать главу'),
+      onTap: busy ? null : () => selecting ? select(entry) : open(entry),
+      onLongPress: () => select(entry),
+      trailing: selecting
+          ? null
+          : PopupMenuButton<String>(
+              tooltip: 'Действия с главой',
+              enabled: !busy,
+              itemBuilder: (_) => [
+                if (!entry.locked && !local && !pending && scheduled == null)
+                  PopupMenuItem(
+                    value: 'download',
+                    child: Text(
+                      started ? 'Продолжить загрузку' : 'Скачать главу',
+                    ),
+                  ),
+                if (scheduled != null && !scheduled.paused && !scheduled.failed)
+                  const PopupMenuItem(
+                    value: 'pause',
+                    child: Text('Приостановить'),
+                  ),
+                if (scheduled != null && (scheduled.paused || scheduled.failed))
+                  const PopupMenuItem(
+                    value: 'resume',
+                    child: Text('Продолжить загрузку'),
+                  ),
+                if (scheduled != null)
+                  const PopupMenuItem(
+                    value: 'cancel',
+                    child: Text('Убрать из очереди'),
+                  ),
+                if ((local || started) && !pending)
+                  const PopupMenuItem(
+                    value: 'remove',
+                    child: Text('Удалить загрузку'),
+                  ),
+                const PopupMenuItem(value: 'site', child: Text('На сайте')),
+              ],
+              onSelected: (action) {
+                if (action == 'download') addToQueue([entry]);
+                if (action == 'pause' && scheduled != null) {
+                  queue.setPaused(scheduled, true);
+                }
+                if (action == 'resume' && scheduled != null) {
+                  queue.setPaused(scheduled, false);
+                }
+                if (action == 'cancel' && scheduled != null) {
+                  queue.cancel(scheduled);
+                }
+                if (action == 'remove') remove(entry);
+                if (action == 'site') web(entry.link(source));
+              },
             ),
-          if (pending)
-            const PopupMenuItem(value: 'pause', child: Text('Приостановить')),
-          if ((local || started) && !pending)
-            const PopupMenuItem(
-              value: 'remove',
-              child: Text('Удалить загрузку'),
-            ),
-          const PopupMenuItem(value: 'site', child: Text('На сайте')),
-        ],
-        onSelected: (action) {
-          if (action == 'download') open(entry, download: true);
-          if (action == 'pause') active?.pause();
-          if (action == 'remove') remove(entry);
-          if (action == 'site') web(entry.link(source));
-        },
-      ),
     );
   }
 
@@ -402,25 +603,87 @@ class _ChapterListState extends State<ChapterList> {
     final filtered = current
         .where(
           (e) =>
-              (!offline || saved.contains(e.id)) &&
+              (!offline || saved.contains(e.id) || partial.contains(e.id)) &&
               ('${e.label} ${e.name} ${e.team}'.toLowerCase().contains(query)),
         )
         .toList();
     final rows = descending ? filtered.reversed.toList() : filtered;
     return Scaffold(
+      bottomNavigationBar: !selecting
+          ? null
+          : SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+                child: FilledButton.icon(
+                  onPressed: selected.isEmpty
+                      ? null
+                      : () => addToQueue(
+                          current.where((e) => selected.contains(e.id)),
+                        ),
+                  icon: const Icon(Icons.download),
+                  label: Text('Скачать выбранные · ${selected.length}'),
+                ),
+              ),
+            ),
       appBar: AppBar(
-        title: Text(book.title),
+        title: Text(selecting ? 'Выбор глав' : book.title),
         actions: [
           IconButton(
-            onPressed: busy ? null : () => refresh(),
-            tooltip: 'Обновить главы',
-            icon: const Icon(Icons.refresh),
+            onPressed: busy
+                ? null
+                : () => setState(() {
+                    selecting = !selecting;
+                    selected.clear();
+                    offline = false;
+                  }),
+            tooltip: selecting ? 'Отменить выбор' : 'Выбрать главы',
+            icon: Icon(selecting ? Icons.close : Icons.checklist),
           ),
-          IconButton(
-            onPressed: () => web(source.contents),
-            tooltip: 'Главы на сайте',
-            icon: const Icon(Icons.open_in_new),
-          ),
+          if (selecting)
+            TextButton(
+              onPressed: () => setState(() {
+                final ids = filtered
+                    .where(
+                      (e) =>
+                          !e.locked &&
+                          !saved.contains(e.id) &&
+                          queue.find(e.positionKey(book.id)) == null,
+                    )
+                    .take(100)
+                    .map((e) => e.id)
+                    .toList();
+                if (ids.every(selected.contains)) {
+                  selected.removeAll(ids);
+                } else {
+                  selected.addAll(ids);
+                }
+              }),
+              child: Text(filtered.length > 100 ? 'Первые 100' : 'Все'),
+            )
+          else ...[
+            if (widget.shelf.watch != null)
+              IconButton(
+                tooltip: following
+                    ? 'Отписаться от глав'
+                    : 'Следить за главами',
+                onPressed: busy || current.isEmpty ? null : toggleFollow,
+                icon: AnimatedSwitcher(
+                  duration: motion(context),
+                  child: Icon(
+                    following
+                        ? Icons.notifications_active_rounded
+                        : Icons.notifications_none_rounded,
+                    key: ValueKey(following),
+                    color: following ? accent : null,
+                  ),
+                ),
+              ),
+            IconButton(
+              onPressed: busy ? null : () => refresh(),
+              tooltip: 'Обновить главы',
+              icon: const Icon(Icons.refresh),
+            ),
+          ],
         ],
       ),
       body: SafeArea(
@@ -457,7 +720,7 @@ class _ChapterListState extends State<ChapterList> {
                                   ),
                                 ),
                             ],
-                            onChanged: busy ? null : choose,
+                            onChanged: busy || selecting ? null : choose,
                           ),
                         const SizedBox(height: 12),
                         TextField(
@@ -479,9 +742,11 @@ class _ChapterListState extends State<ChapterList> {
                         Row(
                           children: [
                             FilterChip(
-                              label: const Text('Офлайн'),
+                              label: const Text('На устройстве'),
                               selected: offline,
-                              onSelected: (v) => setState(() => offline = v),
+                              onSelected: selecting
+                                  ? null
+                                  : (v) => setState(() => offline = v),
                             ),
                             const Spacer(),
                             TextButton.icon(

@@ -73,7 +73,7 @@ void main() {
       await tester.pumpWidget(
         DreamLib(chapters, History((_, _) async {}), shelf: shelf),
       );
-      expect(find.byType(GridView), findsOneWidget);
+      expect(find.byType(SliverGrid), findsOneWidget);
       await tester.tap(find.text('Книга'));
       await tester.pumpAndSettle();
       expect(find.text('Описание без интернета'), findsOneWidget);
@@ -85,7 +85,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Показать списком'));
       await tester.pumpAndSettle();
-      expect(find.byType(GridView), findsNothing);
+      expect(find.byType(SliverGrid), findsNothing);
       expect(find.text('Книга'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },

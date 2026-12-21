@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'android_subscriptions.dart';
+import 'chapter_watch.dart';
 import 'feeds.dart';
 
 const job = 'dreamlib.rss';
@@ -82,7 +83,13 @@ void callbackDispatcher() {
     final prefs = SharedPreferencesAsync();
     if (await prefs.getBool(backgroundKey) != true) return true;
     final store = await AndroidSubscriptions.open();
-    final count = await syncDue(store, DateTime.now());
+    var count = await syncDue(store, DateTime.now());
+    final watch = await ChapterWatch.open();
+    try {
+      count += await watch.sync();
+    } finally {
+      await watch.close();
+    }
     if (count > 0 &&
         await prefs.getBool(backgroundKey) == true &&
         await prefs.getBool(alertsKey) == true) {

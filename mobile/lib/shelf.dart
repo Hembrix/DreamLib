@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'feeds.dart';
 import 'title_source.dart';
+import 'download_queue.dart';
+import 'chapter_watch.dart';
 import 'android_subscriptions.dart';
 
 import 'package:archive/archive.dart';
@@ -109,7 +111,17 @@ class Item {
 class Shelf extends ChangeNotifier {
   final Database db;
   final AndroidSubscriptions? subscriptions;
-  Shelf(this.db, {this.subscriptions});
+  final ChapterWatch? watch;
+  List<WatchState> watched = [];
+  Shelf(this.db, {this.subscriptions, this.watch});
+  WatchState? watchedBook(String id) =>
+      watched.where((w) => w.book == id).firstOrNull;
+  Future<void> reloadWatched() async {
+    watched = await watch?.rows() ?? [];
+    notifyListeners();
+  }
+
+  late final queue = DownloadQueue(db);
   final store = stringMapStoreFactory.store('books');
   List<Item> items = [];
   static Future<Shelf> open() async {
@@ -120,6 +132,7 @@ class Shelf extends ChangeNotifier {
     final shelf = Shelf(
       db,
       subscriptions: android ? await AndroidSubscriptions.open() : null,
+      watch: android ? await ChapterWatch.open() : null,
     );
     if (android) {
       for (final r in await shelf.store.find(db)) {
@@ -129,10 +142,14 @@ class Shelf extends ChangeNotifier {
       }
     }
     await shelf.reload();
+    await shelf.queue.restore(
+      shelf.items.where((i) => i.source != null).map((i) => i.id).toSet(),
+    );
     return shelf;
   }
 
   Future<void> reload() async {
+    watched = await watch?.rows() ?? [];
     final records = await store.find(
       db,
       finder: Finder(sortOrders: [SortOrder('time', false)]),
@@ -250,6 +267,7 @@ class Shelf extends ChangeNotifier {
   }
 
   Future<void> remove(Item item) async {
+    if (item.source != null) await watch?.unfollow(item.id);
     if (item.feed != null && subscriptions != null) {
       await subscriptions!.remove(item.id);
     } else {

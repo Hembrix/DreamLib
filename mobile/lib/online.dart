@@ -8,6 +8,34 @@ import 'title_source.dart';
 
 const invalidChapter = FormatException('Данные главы недоступны');
 final _number = RegExp(r'^\d{1,8}(?:\.\d{1,6})?$');
+final _branch = RegExp(r'^\d{1,16}$');
+final _controls = RegExp(r'[\x00-\x1f\x7f]');
+
+String _chapterNumber(Object? value) {
+  final normalized = value.toString().trim().replaceFirst(',', '.');
+  if (!_number.hasMatch(normalized)) throw invalidChapter;
+  return normalized;
+}
+
+bool _invalidSegment(String segment) =>
+    segment.isEmpty ||
+    segment == '.' ||
+    segment == '..' ||
+    segment.contains('/') ||
+    segment.contains('\\') ||
+    segment.contains(_controls);
+
+bool _invalidPath(String path) {
+  try {
+    return path
+        .split('/')
+        .skip(1)
+        .map(Uri.decodeComponent)
+        .any(_invalidSegment);
+  } on ArgumentError {
+    return true;
+  }
+}
 
 class EpisodeRef {
   final int id;
@@ -53,9 +81,8 @@ class PageSpec {
         url.scheme != 'https' ||
         url.port != 443 ||
         url.userInfo.isNotEmpty ||
-        url.pathSegments.any(
-          (e) => e == '..' || e.contains('/') || e.contains('\\'),
-        )) {
+        url.hasFragment ||
+        url.pathSegments.any(_invalidSegment)) {
       throw invalidChapter;
     }
     return PageSpec(url, w, h);
@@ -72,20 +99,24 @@ Future<Uint8List> readPublic(
   Future<Uint8List> run() async {
     final req = http.Request('GET', url)..followRedirects = false;
     req.headers['Referer'] = '$origin/';
-    final res = await client.send(req);
+    final res = await client.send(req).timeout(const Duration(seconds: 22));
     if (res.statusCode != 200 ||
-        (image && !(res.headers['content-type'] ?? '').startsWith('image/'))) {
+        (image &&
+            !(res.headers['content-type'] ?? '').toLowerCase().startsWith(
+              'image/',
+            ))) {
       throw invalidChapter;
     }
     final bytes = BytesBuilder(copy: false);
-    await for (final part in res.stream) {
+    await for (final part in res.stream.timeout(const Duration(seconds: 22))) {
       if (bytes.length + part.length > limit) throw invalidChapter;
       bytes.add(part);
     }
     return bytes.takeBytes();
   }
 
-  return run().timeout(const Duration(seconds: 22));
+  // Tall webtoon pages can still be receiving bytes after 22 seconds.
+  return run().timeout(Duration(seconds: image ? 75 : 30));
 }
 
 class Online {
@@ -109,26 +140,41 @@ class Online {
       );
       return parseList(await get(uri), '0', 1);
     }
-    if (!RegExp(r'^\d+$').hasMatch(branch)) throw invalidChapter;
+    if (!_branch.hasMatch(branch)) throw invalidChapter;
     final items = <int, EpisodeRef>{};
+    int? expectedIndex;
     for (int page = 1; page <= 50; page++) {
       final uri = Uri.https('api.remanga.org', '/api/titles/chapters/', {
         'branch_id': branch,
         'page': '$page',
         'count': '100',
       });
-      final rows = parseList(await get(uri), branch, page);
-      final previous = items.length;
+      final rows = _rows(await get(uri), branch, page);
+      // ReManga numbers rows from newest to oldest. A short response is
+      // not necessarily the last one if the server limits the page size.
       for (final row in rows) {
+        final index = int.tryParse(row['index'].toString());
+        if (expectedIndex != null && index != expectedIndex) {
+          throw invalidChapter;
+        }
+        if (index != null && index > 0) expectedIndex = index - 1;
+      }
+      for (final row in _episodes(rows, branch)) {
+        if (items.containsKey(row.id)) throw invalidChapter;
         items[row.id] = row;
       }
-      if (rows.length < 100) return items.values.toList().reversed.toList();
-      if (previous == items.length) throw invalidChapter;
+      if (expectedIndex == 0 || (expectedIndex == null && rows.length < 100)) {
+        return items.values.toList().reversed.toList();
+      }
+      if (rows.isEmpty) throw invalidChapter;
     }
     throw invalidChapter;
   }
 
-  List<EpisodeRef> parseList(String data, String branch, int page) {
+  List<EpisodeRef> parseList(String data, String branch, int page) =>
+      _episodes(_rows(data, branch, page), branch);
+
+  List<Map> _rows(String data, String branch, int page) {
     final root = jsonDecode(data);
     if (root is! Map) throw invalidChapter;
     final rem = source.remanga;
@@ -139,20 +185,39 @@ class Online {
       throw invalidChapter;
     }
     final rows = root[rem ? 'content' : 'data'];
-    if (rows is! List || (page == 1 && rows.isEmpty)) throw invalidChapter;
+    if (rows is! List ||
+        (page == 1 && rows.isEmpty) ||
+        rows.any((row) => row is! Map)) {
+      throw invalidChapter;
+    }
+    return rows.cast<Map>();
+  }
+
+  List<EpisodeRef> _episodes(List<Map> rows, String branch) {
+    final rem = source.remanga;
     final out = <int, EpisodeRef>{};
     for (final row in rows) {
-      final volume = row[rem ? 'tome' : 'volume'].toString();
-      final number = row[rem ? 'chapter' : 'number'].toString();
-      if (!_number.hasMatch(volume) || !_number.hasMatch(number)) {
+      final volume = _chapterNumber(row[rem ? 'tome' : 'volume']);
+      final number = _chapterNumber(row[rem ? 'chapter' : 'number']);
+      final variants = rem ? [row] : row['branches'];
+      if (variants is! List ||
+          variants.isEmpty ||
+          (!rem &&
+              row['branches_count'] is int &&
+              row['branches_count'] > variants.length)) {
         throw invalidChapter;
       }
-      final variants = rem ? [row] : row['branches'];
-      if (variants is! List || variants.isEmpty) throw invalidChapter;
       for (final v in variants) {
+        if (v is! Map) throw invalidChapter;
         final id = v['id'];
         final key = rem ? branch : (v['branch_id'] ?? 0).toString();
-        if (id is! int || id <= 0 || !RegExp(r'^\d+$').hasMatch(key)) {
+        if (id is! int ||
+            id <= 0 ||
+            !_branch.hasMatch(key) ||
+            out.containsKey(id) ||
+            (rem &&
+                v['branch_id'] != null &&
+                v['branch_id'].toString() != branch)) {
           throw invalidChapter;
         }
         final teams = v[rem ? 'publishers' : 'teams'];
@@ -161,6 +226,9 @@ class Online {
                   .whereType<Map>()
                   .map((t) => t['name'])
                   .whereType<String>()
+                  .map((name) => name.trim())
+                  .where((name) => name.isNotEmpty)
+                  .toSet()
                   .join(', ')
             : '';
         out[id] = EpisodeRef(
@@ -170,7 +238,11 @@ class Online {
           key,
           team,
           (row['name'] ?? '').toString().trim(),
-          rem ? v['is_paid'] != false : v['expired_type'] != 0,
+          rem
+              ? v['is_paid'] != false || v['is_published'] == false
+              : v['expired_type'] != 0 ||
+                    v['is_paid'] == true ||
+                    row['is_paid'] == true,
         );
       }
     }
@@ -205,10 +277,18 @@ class Online {
                 r['pages'] is List,
           )
           .firstOrNull;
-      if (row == null || row['title_id'] is! int) throw invalidChapter;
+      if (row == null ||
+          row['title_id'] is! int ||
+          row['title_id'] <= 0 ||
+          row['is_published'] == false) {
+        throw invalidChapter;
+      }
       for (final group in row['pages']) {
         if (group is! List || group.isEmpty) throw invalidChapter;
         for (final part in group) {
+          if (part is! Map || part['link'] is! String || out.length >= 600) {
+            throw invalidChapter;
+          }
           final url = Uri.parse(part['link']);
           if (!RegExp(r'^img\d+\.reimg2\.org$').hasMatch(url.host) ||
               !url.path.startsWith('/images/${row['title_id']}/')) {
@@ -218,31 +298,50 @@ class Online {
         }
       }
     } else {
-      final r = jsonDecode(data)['data'];
+      final root = jsonDecode(data);
+      if (root is! Map) throw invalidChapter;
+      final r = root['data'];
       if (r is! Map ||
           r['id'] != entry.id ||
           r['manga_id'].toString() != source.slug.split('--').first ||
           r['expired_type'] != 0 ||
+          r['is_paid'] == true ||
+          r['is_published'] == false ||
           (r['branch_id'] ?? 0).toString() != entry.branch ||
-          r['volume'].toString() != entry.volume ||
-          r['number'].toString() != entry.number ||
+          _chapterNumber(r['volume']) != entry.volume ||
+          _chapterNumber(r['number']) != entry.number ||
           r['pages'] is! List) {
         throw invalidChapter;
       }
       for (final part in r['pages']) {
+        if (part is! Map || part['url'] is! String || out.length >= 600) {
+          throw invalidChapter;
+        }
         final path = part['url'].toString().replaceFirst(RegExp(r'^/+'), '/');
         if (part['chapter_id'] != entry.id ||
             part['external'] != 0 ||
-            part['chunks'] != 0 ||
+            // The compressed server returns a full page even for a source
+            // that also declares a tiled representation.
+            part['chunks'] is! int ||
+            part['chunks'] < 0 ||
             !path.startsWith('/manga/') ||
-            !path.contains('/chapters/${entry.id}/') ||
-            path.contains('..')) {
+            path.contains('\\') ||
+            path.contains('?') ||
+            path.contains('#') ||
+            _invalidPath(path)) {
           throw invalidChapter;
         }
-        out.add(PageSpec.checked(Uri.https('img3.cdnlibs.org', path), part));
+        final uri = Uri.parse('https://img3.cdnlibs.org$path');
+        final parts = uri.pathSegments;
+        if (parts.length < 5 ||
+            parts[2] != 'chapters' ||
+            parts[3] != entry.id.toString()) {
+          throw invalidChapter;
+        }
+        out.add(PageSpec.checked(uri, part));
       }
     }
-    if (out.isEmpty || out.length > 600) throw invalidChapter;
+    if (out.isEmpty) throw invalidChapter;
     return out;
   }
 }

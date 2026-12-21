@@ -40,6 +40,15 @@ class TitleSource {
       : page.replace(queryParameters: {'section': 'chapters'});
 
   static TitleSource? match(Uri uri) {
+    try {
+      return _match(uri);
+    } on FormatException {
+      // Uri can defer UTF-8 validation until path segments are decoded.
+      return null;
+    }
+  }
+
+  static TitleSource? _match(Uri uri) {
     if (uri.scheme != 'https' || uri.port != 443 || uri.userInfo.isNotEmpty) {
       return null;
     }
@@ -70,13 +79,20 @@ class TitleSource {
       return null;
     }
     if (path.length == 2) return TitleSource._(false, path[1], null, uri);
-    final reader = RegExp(r'^read/v(\d{1,6})/c(\d{1,6}(?:\.\d{1,5})?)$')
-        .firstMatch(path.skip(2).join('/'));
-    if (reader == null) return null;
+    if (path.length != 5 || path[2] != 'read') return null;
+    final volume = RegExp(r'^v(\d{1,8}(?:\.\d{1,6})?)$').firstMatch(path[3]);
+    final chapter = RegExp(r'^c(\d{1,8}(?:\.\d{1,6})?)$').firstMatch(path[4]);
+    if (volume == null || chapter == null) return null;
+    final branch = uri.queryParametersAll['bid'];
+    if (branch != null &&
+        (branch.length != 1 ||
+            !RegExp(r'^\d{1,16}$').hasMatch(branch.single))) {
+      return null;
+    }
     return TitleSource._(
       false,
       path[1],
-      'Том ${reader[1]} · Глава ${reader[2]}',
+      'Том ${volume[1]} · Глава ${chapter[1]}',
       uri,
     );
   }
@@ -181,21 +197,29 @@ class TitleSource {
     final branches = <String>[];
     final translations = <String, String>{};
     if (details['branches'] case List rows) {
-      for (final row in rows) {
-        if (row case {'publishers': List teams, 'count_chapters': int count}) {
-          final names = [
+      for (final row in rows.whereType<Map>()) {
+        // A missing publisher or counter need not hide an accessible branch.
+        final teams = row['publishers'];
+        final names = <String>{
+          if (teams is List)
             for (final team in teams)
-              if (team case {'name': String name}) name,
-          ];
-          branches.add(
-            '${names.isEmpty ? "Перевод" : names.join(", ")} · Главы: $count',
-          );
-          if (row['id'] case int id) {
-            translations[id.toString()] = names.isEmpty
-                ? 'Перевод $id'
-                : names.join(', ');
-          }
-        }
+              if (team case {'name': String name} when name.trim().isNotEmpty)
+                name.trim(),
+        };
+        final count = row['count_chapters'];
+        final id = row['id']?.toString();
+        final hasId = id != null && RegExp(r'^[1-9]\d{0,15}$').hasMatch(id);
+        if (!hasId && count is! int) continue;
+        if (hasId && translations.containsKey(id)) continue;
+        final label = names.isNotEmpty
+            ? names.join(', ')
+            : hasId
+            ? 'Перевод $id'
+            : 'Перевод';
+        branches.add(
+          count is int && count >= 0 ? '$label · Главы: $count' : label,
+        );
+        if (hasId) translations[id] = label;
       }
     }
     String? start;

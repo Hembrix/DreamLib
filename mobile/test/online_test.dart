@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:dreamlib/download.dart';
 import 'package:dreamlib/online.dart';
@@ -121,7 +122,21 @@ void main() {
         );
         final bytes = await pageBytes(pages.first, api.source.page.origin);
         expect(bytes.length, greaterThan(1000));
-      }, timeout: const Timeout(Duration(seconds: 90)));
+        if (!api.source.remanga) {
+          final extra = await api.pages(
+            rows.firstWhere((row) => row.number == '3'),
+          );
+          final data = await pageBytes(extra.first, api.source.page.origin);
+          final buffer = await ui.ImmutableBuffer.fromUint8List(data);
+          final image = await ui.ImageDescriptor.encoded(buffer);
+          expect(
+            image.height / image.width,
+            closeTo(extra.first.height / extra.first.width, .05),
+          );
+          image.dispose();
+          buffer.dispose();
+        }
+      }, timeout: const Timeout(Duration(minutes: 3)));
     }
   }
 }

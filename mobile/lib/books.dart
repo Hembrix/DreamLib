@@ -7,6 +7,7 @@ import 'title_source.dart';
 import 'title_page.dart';
 import 'chapter_list.dart';
 import 'download.dart';
+import 'downloads_view.dart';
 
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
@@ -20,8 +21,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'library.dart';
 import 'shelf.dart';
 
-const accent = Color(0xffa6ecd6);
-const panel = Color(0xff1a2030);
+import 'style.dart';
+
 const statuses = ['В планах', 'Читаю', 'Прочитано'];
 
 class Books extends StatefulWidget {
@@ -37,7 +38,7 @@ class Books extends StatefulWidget {
 class _BooksState extends State<Books> {
   String query = '', filter = 'Все';
   int tab = 0;
-  bool busy = false;
+  bool busy = false, fetching = false;
   Shelf get shelf => widget.shelf;
   late final AppLifecycleListener life;
   late final Timer timer;
@@ -91,9 +92,17 @@ class _BooksState extends State<Books> {
                       const Duration(hours: 6)),
         )
         .toList();
-    if (due.isEmpty) return;
+    if (due.isEmpty && shelf.watched.isEmpty) return;
     setState(() => checking = true);
     try {
+      if (shelf.watched.isNotEmpty) {
+        try {
+          await shelf.watch?.sync(force: manual);
+          await shelf.reloadWatched();
+        } catch (_) {
+          if (manual) message('Не удалось проверить подписки');
+        }
+      }
       for (final item in due) {
         if (!mounted) break;
         try {
@@ -130,7 +139,12 @@ class _BooksState extends State<Books> {
         'Не удалось выполнить действие. Проверьте файл и свободное место.',
       );
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted) {
+        setState(() {
+          busy = false;
+          fetching = false;
+        });
+      }
     }
   }
 
@@ -165,7 +179,8 @@ class _BooksState extends State<Books> {
         ),
       ],
     );
-    if (file == null) return;
+    if (file == null || !mounted) return;
+    setState(() => fetching = true);
     if (await file.length() > maxArchive) {
       throw const FormatException('Архив больше 32 МБ');
     }
@@ -201,7 +216,8 @@ class _BooksState extends State<Books> {
       context: context,
       builder: (_) => LinkDialog(initial),
     );
-    if (data == null) return;
+    if (data == null || !mounted) return;
+    setState(() => fetching = true);
     final title = TitleSource.match(data.$2);
     if (title != null && data.$3) {
       TitleInfo? info;
@@ -310,10 +326,12 @@ class _BooksState extends State<Books> {
     if (ok == true) {
       if (item.source != null) {
         final root = await bookFolder(item.id);
-        if (Transfer.active?.folder.parent.path == root.path) {
+        if (shelf.queue.current?.book == item.id ||
+            Transfer.active?.folder.parent.path == root.path) {
           message('Сначала приостановите загрузку главы');
           return;
         }
+        await shelf.queue.dropBook(item.id);
         if (await root.exists()) await root.delete(recursive: true);
         await chapterCache.record(item.id).delete(shelf.db);
       }
@@ -331,488 +349,980 @@ class _BooksState extends State<Books> {
     super.dispose();
   }
 
-  Widget resumeCard() {
-    final id = widget.history.last;
-    if (id == null) return const SizedBox.shrink();
-    if (id.startsWith('online/')) {
-      final item = shelf.items
-          .where(
-            (i) =>
-                id.startsWith('online/${i.id}/') &&
-                i.source != null &&
-                i.status != 'Прочитано',
-          )
-          .firstOrNull;
-      if (item == null) return const SizedBox.shrink();
-      return Card(
-        color: const Color(0xff183632),
-        margin: const EdgeInsets.only(bottom: 16),
-        child: ListTile(
-          leading: const Icon(Icons.menu_book_rounded, color: accent),
-          title: const Text(
-            'Продолжить чтение',
-            style: TextStyle(color: accent, fontWeight: FontWeight.bold),
-          ),
-          subtitle: Text(
-            '${item.title} · Стр. ${(widget.history.positions[id] ?? 0).floor() + 1}',
-          ),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (_) =>
-                  ChapterList(item, shelf, widget.history, resume: id),
+  bool searching = false;
+  late String order =
+      widget.history.settings?.getString('library.order') ??
+      'Недавно добавленные';
+  Future<void> addMenu() async {
+    final action = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 0, 16, 14),
+                  child: Text(
+                    'Добавить в библиотеку',
+                    style: TextStyle(fontSize: 21, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.link_rounded, color: accent),
+                  title: const Text('По ссылке'),
+                  subtitle: const Text('ReManga, MangaLib, WEBTOON и закладки'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.pop(ctx, 1),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.folder_open_rounded, color: accent),
+                  title: const Text('С устройства'),
+                  subtitle: const Text('Архив CBZ или ZIP'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.pop(ctx, 2),
+                ),
+              ],
             ),
           ),
         ),
-      );
+      ),
+    );
+    if (action != null && mounted) {
+      await guard(action == 1 ? addLink : importBook);
     }
+  }
+
+  Widget resumeCard() {
+    final id = widget.history.last;
+    if (id == null) return const SizedBox.shrink();
     final index = widget.chapters.indexWhere((c) => c.id == id);
-    final file = shelf.items
-        .where((i) => i.id == id && i.bytes != null && i.status != 'Прочитано')
+    final online = id.startsWith('online/');
+    final item = shelf.items
+        .where(
+          (i) =>
+              i.status != 'Прочитано' &&
+              (online
+                  ? id.startsWith('online/${i.id}/') && i.source != null
+                  : i.id == id && i.bytes != null),
+        )
         .firstOrNull;
-    if (index < 0 && file == null) return const SizedBox.shrink();
-    final total = file?.count ?? widget.chapters[index].pages.length;
+    if (index < 0 && item == null) return const SizedBox.shrink();
+    final meta = widget.history.settings?.getStringList('reader.lastOnline');
+    final known =
+        online && meta != null && meta.length == 3 && meta.first == id;
+    final total = online
+        ? (known ? int.tryParse(meta.last) : null)
+        : item?.count ?? widget.chapters[index].pages.length;
+    final chapter = known
+        ? 'Глава ${meta[1]} · '
+        : item == null
+        ? 'Глава $id · '
+        : '';
     final current = (widget.history.positions[id] ?? 0).floor() + 1;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.only(bottom: 20),
       child: Material(
-        color: const Color(0xff183632),
-        borderRadius: BorderRadius.circular(18),
         clipBehavior: Clip.antiAlias,
+        color: const Color(0xff242033),
+        borderRadius: BorderRadius.circular(22),
         child: InkWell(
           onTap: () {
-            if (file != null) {
-              guard(() => read(file));
-              return;
+            if (item == null) {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) =>
+                      Reader(widget.chapters, index, widget.history),
+                ),
+              );
+            } else if (online) {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) =>
+                      ChapterList(item, shelf, widget.history, resume: id),
+                ),
+              );
+            } else {
+              guard(() => read(item));
             }
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => Reader(widget.chapters, index, widget.history),
-              ),
-            );
           },
-          child: Column(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 68,
+                  height: 95,
+                  child: item == null
+                      ? ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Image.asset(
+                            'assets/1-1.png',
+                            fit: BoxFit.cover,
+                          ),
+                        )
+                      : BookCover(item),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Продолжить чтение',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: accent,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        item?.title ?? 'Море огней',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 17,
+                          height: 1.2,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '$chapterСтр. $current${total == null ? "" : " из $total"}',
+                        style: const TextStyle(fontSize: 12, color: muted),
+                      ),
+                      if (total != null && total > 0) ...[
+                        const SizedBox(height: 9),
+                        AnimatedMeter(current / total),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                const CircleAvatar(
+                  radius: 20,
+                  backgroundColor: accent,
+                  child: Icon(Icons.play_arrow_rounded, color: ink, size: 26),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget menu(Item item) => PopupMenuButton<String>(
+    tooltip: 'Статус и удаление',
+    icon: const Icon(Icons.more_horiz_rounded, size: 21),
+    onSelected: (v) => guard(() => change(item, v)),
+    itemBuilder: (_) => [
+      for (final s in [...statuses, 'Удалить'])
+        PopupMenuItem(
+          value: s,
+          child: Row(
             children: [
-              ListTile(
-                leading: const Icon(Icons.menu_book_rounded, color: accent),
-                title: const Text(
-                  'Продолжить чтение',
-                  style: TextStyle(color: accent, fontWeight: FontWeight.bold),
-                ),
-                subtitle: Text(
-                  '${file?.title ?? "Море огней · гл. $id"} · $current / $total',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                trailing: const Icon(Icons.chevron_right),
+              Icon(
+                s == 'Удалить'
+                    ? Icons.delete_outline_rounded
+                    : s == item.status
+                    ? Icons.check_circle_rounded
+                    : Icons.circle_outlined,
+                color: s == 'Удалить'
+                    ? const Color(0xffff9a97)
+                    : s == item.status
+                    ? accent
+                    : muted,
+                size: 18,
               ),
-              LinearProgressIndicator(
-                value: current / total,
-                minHeight: 3,
-                color: accent,
+              const SizedBox(width: 12),
+              Text(s),
+            ],
+          ),
+        ),
+    ],
+  );
+  Widget bookTile(Item item, int index) {
+    final cover = HeroMode(
+      enabled: !MediaQuery.disableAnimationsOf(context),
+      child: Hero(tag: 'cover/${item.id}', child: BookCover(item)),
+    );
+    final site =
+        item.source?.site ??
+        (item.feed != null ? 'WEBTOON' : item.link?.host ?? 'CBZ');
+    final fresh =
+        item.feed?.fresh ?? shelf.watchedBook(item.id)?.fresh.length ?? 0;
+    final position = widget.history.positions[item.id];
+    final status = '${item.status}${fresh > 0 ? " · +$fresh" : ""}';
+    final content = grid
+        ? InkWell(
+            onTap: () => guard(() => read(item)),
+            borderRadius: radius,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AspectRatio(
+                  aspectRatio: 0.72,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      cover,
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Material(
+                          color: const Color(0xd91b1c25),
+                          shape: const CircleBorder(),
+                          child: SizedBox.square(
+                            dimension: 36,
+                            child: menu(item),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        left: 7,
+                        right: 7,
+                        bottom: 7,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(7),
+                              color: const Color(0xe5101116),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              child: Text(
+                                site,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 11,
+                                  color: Colors.white,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: MediaQuery.textScalerOf(context).scale(15) * 2.5,
+                  child: Text(
+                    item.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 15,
+                      height: 1.25,
+                      letterSpacing: -.2,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: item.status == 'Читаю'
+                            ? accent
+                            : item.status == 'Прочитано'
+                            ? const Color(0xff70daba)
+                            : muted,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const SizedBox.square(dimension: 6),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        status,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12, color: muted),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          )
+        : Material(
+            color: panel,
+            borderRadius: radius,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => guard(() => read(item)),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 10, 4, 10),
+                child: Row(
+                  children: [
+                    SizedBox(width: 60, height: 82, child: cover),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            site,
+                            style: const TextStyle(
+                              color: accent,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            item.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              height: 1.22,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            position == null
+                                ? status
+                                : '$status · Стр. ${position.floor() + 1}',
+                            style: const TextStyle(fontSize: 12, color: muted),
+                          ),
+                        ],
+                      ),
+                    ),
+                    menu(item),
+                  ],
+                ),
+              ),
+            ),
+          );
+    return Reveal(
+      key: ValueKey(item.id),
+      order: index < 6 ? index : 0,
+      child: content,
+    );
+  }
+
+  Widget toolbar(int count) => Row(
+    children: [
+      Expanded(
+        child: Text(
+          'Моя полка  ·  $count',
+          style: const TextStyle(
+            fontSize: 19,
+            letterSpacing: -.4,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+      PopupMenuButton<String>(
+        initialValue: order,
+        tooltip: 'Сортировка',
+        icon: const Icon(Icons.sort_rounded, color: muted),
+        onSelected: (s) {
+          setState(() => order = s);
+          widget.history.settings?.setString('library.order', s);
+        },
+        itemBuilder: (_) => [
+          for (final s in ['Недавно добавленные', 'По названию', 'По статусу'])
+            PopupMenuItem(value: s, child: Text(s)),
+        ],
+      ),
+      IconButton(
+        tooltip: grid ? 'Показать списком' : 'Показать обложки',
+        icon: AnimatedSwitcher(
+          duration: motion(context),
+          child: Icon(
+            grid ? Icons.view_list_rounded : Icons.grid_view_rounded,
+            key: ValueKey(grid),
+            color: muted,
+          ),
+        ),
+        onPressed: () {
+          setState(() => grid = !grid);
+          widget.history.settings?.setBool('library.grid', grid);
+        },
+      ),
+    ],
+  );
+
+  Widget filters() => SingleChildScrollView(
+    scrollDirection: Axis.horizontal,
+    child: Row(
+      children: [
+        for (final s in ['Все', ...statuses])
+          Padding(
+            padding: const EdgeInsets.only(right: 7),
+            child: Semantics(
+              button: true,
+              selected: filter == s,
+              child: GestureDetector(
+                onTap: () => setState(() => filter = s),
+                child: AnimatedContainer(
+                  duration: motion(context),
+                  curve: Curves.easeOutCubic,
+                  decoration: BoxDecoration(
+                    color: filter == s ? accent : panel,
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  child: AnimatedDefaultTextStyle(
+                    duration: motion(context),
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: filter == s ? ink : const Color(0xffc7c7d3),
+                    ),
+                    child: Text(s),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
+
+  Widget demoTile() => Material(
+    color: panel,
+    borderRadius: radius,
+    clipBehavior: Clip.antiAlias,
+    child: InkWell(
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => widget.demo),
+      ),
+      child: Row(
+        children: [
+          Image.asset(
+            'assets/1-1.png',
+            width: 94,
+            height: 126,
+            fit: BoxFit.cover,
+          ),
+          const SizedBox(width: 16),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'В приложении',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                SizedBox(height: 6),
+                Text(
+                  'Море огней',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+                SizedBox(height: 4),
+                Text(
+                  '2 главы · офлайн',
+                  style: TextStyle(color: muted, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+          const Icon(Icons.arrow_forward_rounded, color: muted),
+          const SizedBox(width: 15),
+        ],
+      ),
+    ),
+  );
+
+  Widget catalog() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Material(
+        color: const Color(0xff262136),
+        borderRadius: radius,
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Добавить по ссылке',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Вставьте адрес произведения или главы, чтобы сохранить его в библиотеке.',
+                style: TextStyle(color: Color(0xffc4bed5), height: 1.45),
+              ),
+              const SizedBox(height: 18),
+              FilledButton.icon(
+                onPressed: busy ? null : () => guard(addLink),
+                icon: const Icon(Icons.add_link_rounded),
+                label: const Text('Вставить ссылку'),
               ),
             ],
           ),
         ),
       ),
+      const SizedBox(height: 24),
+      const Text(
+        'Источники',
+        style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+      ),
+      const SizedBox(height: 12),
+      for (final e in sources.entries.indexed)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Reveal(
+            order: e.$1,
+            child: Material(
+              color: panel,
+              borderRadius: radius,
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                contentPadding: const EdgeInsets.fromLTRB(14, 7, 10, 7),
+                leading: CircleAvatar(
+                  backgroundColor: const [
+                    Color(0xffa4c6ff),
+                    Color(0xffffbf89),
+                    Color(0xff80e7b6),
+                  ][e.$1],
+                  child: Text(
+                    e.$2.key.substring(0, 1),
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w900,
+                      color: ink,
+                    ),
+                  ),
+                ),
+                title: Text(
+                  e.$2.key,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  e.$2.value,
+                  style: const TextStyle(color: muted, fontSize: 12),
+                ),
+                trailing: TextButton(
+                  onPressed: busy
+                      ? null
+                      : () => guard(
+                          () => addLink(
+                            e.$1 == 0
+                                ? 'https://remanga.org/manga/%3C17.06.2026%3Egenius-mushroom-trainer/main'
+                                : e.$1 == 1
+                                ? 'https://mangalib.me/ru/manga/2706--oemojisangjuui'
+                                : exampleSeries,
+                          ),
+                        ),
+                  child: const Text('Пример'),
+                ),
+                onTap: () => guard(() => external(Uri.https(e.$2.value, '/'))),
+              ),
+            ),
+          ),
+        ),
+      const SizedBox(height: 16),
+      demoTile(),
+    ],
+  );
+
+  Widget header() => Padding(
+    padding: const EdgeInsets.only(bottom: 20),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(
+            destinations[tab].$1,
+            style: const TextStyle(
+              fontSize: 29,
+              height: 1.2,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -1,
+            ),
+          ),
+        ),
+        if (tab == 0) ...[
+          IconButton(
+            tooltip: 'Поиск',
+            onPressed: () {
+              setState(() {
+                searching = !searching;
+                if (!searching) {
+                  search.clear();
+                  query = '';
+                }
+              });
+            },
+            icon: AnimatedSwitcher(
+              duration: motion(context),
+              child: Icon(
+                searching ? Icons.close_rounded : Icons.search_rounded,
+                key: ValueKey(searching),
+                size: 26,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          IconButton.filled(
+            tooltip: 'Добавить книгу',
+            onPressed: busy ? null : addMenu,
+            icon: const Icon(Icons.add_rounded, size: 26),
+          ),
+        ],
+      ],
+    ),
+  );
+
+  Widget library(List<Item> items) {
+    final demo =
+        filter == 'Все' && 'море огней'.contains(query.trim().toLowerCase());
+    if (order == 'По названию') {
+      items.sort(
+        (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+      );
+    }
+    if (order == 'По статусу') {
+      items.sort(
+        (a, b) =>
+            statuses.indexOf(a.status).compareTo(statuses.indexOf(b.status)),
+      );
+    }
+    return CustomScrollView(
+      key: PageStorageKey('library-$filter-$grid'),
+      slivers: [
+        SliverToBoxAdapter(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              header(),
+              MotionSize(
+                duration: motion(context),
+                alignment: Alignment.topCenter,
+                child: searching
+                    ? Padding(
+                        padding: const EdgeInsets.only(bottom: 18),
+                        child: TextField(
+                          controller: search,
+                          autofocus: true,
+                          onChanged: (v) => setState(() => query = v),
+                          decoration: const InputDecoration(
+                            prefixIcon: Icon(Icons.search),
+                            hintText: 'Название, жанр или сайт',
+                          ),
+                        ),
+                      )
+                    : const SizedBox.shrink(),
+              ),
+              if (fetching) const LinearProgressIndicator(),
+              if (!searching && filter == 'Все') resumeCard(),
+              if (shelf.items.isNotEmpty) ...[
+                filters(),
+                const SizedBox(height: 12),
+                toolbar(items.length),
+                const SizedBox(height: 8),
+              ],
+              if (items.isEmpty && shelf.items.isNotEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 28),
+                  child: Center(
+                    child: Text(
+                      'На этой полке пока нет книг',
+                      style: TextStyle(color: muted),
+                    ),
+                  ),
+                ),
+              if (shelf.items.isEmpty && !searching) ...[
+                Material(
+                  color: panel,
+                  borderRadius: radius,
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const Icon(
+                          Icons.auto_stories_rounded,
+                          size: 42,
+                          color: accent,
+                        ),
+                        const SizedBox(height: 14),
+                        const Text(
+                          'Первая книга',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Добавьте произведение по ссылке или откройте архив на устройстве.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(height: 1.5, color: muted),
+                        ),
+                        const SizedBox(height: 20),
+                        FilledButton.icon(
+                          onPressed: busy ? null : () => guard(addLink),
+                          icon: const Icon(Icons.link_rounded),
+                          label: const Text('Добавить ссылку'),
+                        ),
+                        TextButton.icon(
+                          onPressed: busy ? null : () => guard(importBook),
+                          icon: const Icon(Icons.folder_open_rounded),
+                          label: const Text('Открыть CBZ'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (items.isNotEmpty && grid)
+          SliverLayoutBuilder(
+            builder: (context, box) {
+              final columns = (box.crossAxisExtent / 152).floor().clamp(2, 5);
+              final width =
+                  (box.crossAxisExtent - (columns - 1) * 14) / columns;
+              return SliverGrid.builder(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns,
+                  crossAxisSpacing: 14,
+                  mainAxisSpacing: 20,
+                  mainAxisExtent:
+                      width / 0.72 +
+                      MediaQuery.textScalerOf(context).scale(15) * 4.0 +
+                      14,
+                ),
+                itemCount: items.length,
+                itemBuilder: (_, i) => bookTile(items[i], i),
+              );
+            },
+          )
+        else if (items.isNotEmpty)
+          SliverList.builder(
+            itemCount: items.length,
+            itemBuilder: (_, i) => Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: bookTile(items[i], i),
+            ),
+          ),
+        if (demo)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 22),
+              child: demoTile(),
+            ),
+          ),
+        const SliverToBoxAdapter(child: SizedBox(height: 26)),
+      ],
     );
   }
 
-  Widget coverGrid(List<Item> items) => LayoutBuilder(
-    builder: (context, box) {
-      final columns = (box.maxWidth / 158).floor().clamp(2, 5);
-      final width = (box.maxWidth - 14 * (columns - 1)) / columns;
-      final height = width / 0.7;
-      final scaler = MediaQuery.textScalerOf(context);
-      return GridView.builder(
-        shrinkWrap: true,
-        primary: false,
-        physics: const NeverScrollableScrollPhysics(),
-        padding: const EdgeInsets.only(bottom: 18),
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: columns,
-          crossAxisSpacing: 14,
-          mainAxisSpacing: 18,
-          mainAxisExtent:
-              height + scaler.scale(15) * 2.8 + scaler.scale(12) * 1.6 + 14,
+  void changeTab(int i) {
+    FocusScope.of(context).unfocus();
+    setState(() => tab = i);
+  }
+
+  static const destinations = [
+    (
+      'Библиотека',
+      Icons.collections_bookmark_outlined,
+      Icons.collections_bookmark_rounded,
+    ),
+    ('Каталог', Icons.explore_outlined, Icons.explore_rounded),
+    (
+      'Обновления',
+      Icons.notifications_none_rounded,
+      Icons.notifications_rounded,
+    ),
+    ('Загрузки', Icons.download_outlined, Icons.download_rounded),
+  ];
+
+  Widget destinationIcon(int i) {
+    final icon = Icon(destinations[i].$2);
+    if (i != 3) return icon;
+    return ListenableBuilder(
+      listenable: shelf.queue,
+      builder: (_, _) => Badge.count(
+        count: shelf.queue.items.length,
+        isLabelVisible: !shelf.queue.empty,
+        backgroundColor: accent,
+        textColor: ink,
+        child: icon,
+      ),
+    );
+  }
+
+  Widget navigationRail(bool extended) {
+    final labels =
+        !extended && MediaQuery.textScalerOf(context).scale(11) <= 12;
+    return NavigationRail(
+      extended: extended,
+      scrollable: true,
+      minWidth: 92,
+      minExtendedWidth: 210,
+      backgroundColor: panel,
+      selectedIndex: tab,
+      onDestinationSelected: changeTab,
+      indicatorColor: const Color(0xff393050),
+      selectedIconTheme: const IconThemeData(color: accent),
+      unselectedIconTheme: const IconThemeData(color: muted),
+      labelType: labels
+          ? NavigationRailLabelType.all
+          : NavigationRailLabelType.none,
+      selectedLabelTextStyle: const TextStyle(
+        fontSize: 11,
+        color: accent,
+        fontWeight: FontWeight.w700,
+      ),
+      unselectedLabelTextStyle: const TextStyle(
+        fontSize: 11,
+        color: muted,
+        fontWeight: FontWeight.w500,
+      ),
+      leading: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 20),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.auto_stories_rounded, size: 31, color: accent),
+            if (extended)
+              const Padding(
+                padding: EdgeInsets.only(left: 12),
+                child: Text(
+                  'DreamLib',
+                  style: TextStyle(
+                    fontSize: 21,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -.6,
+                  ),
+                ),
+              ),
+          ],
         ),
-        itemCount: items.length,
-        itemBuilder: (context, index) {
-          final item = items[index];
-          final site =
-              item.source?.site ??
-              (item.feed != null ? 'WEBTOON' : item.link?.host ?? 'CBZ');
-          return InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () => guard(() => read(item)),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SizedBox(
-                  height: height,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      BookCover(item),
-                      Positioned(
-                        top: 6,
-                        right: 6,
-                        child: Material(
-                          color: Colors.black54,
-                          shape: const CircleBorder(),
-                          child: PopupMenuButton<String>(
-                            tooltip: 'Статус и удаление',
-                            icon: const Icon(Icons.more_vert, size: 20),
-                            onSelected: (v) => guard(() => change(item, v)),
-                            itemBuilder: (_) => [
-                              for (final s in [...statuses, 'Удалить'])
-                                PopupMenuItem(value: s, child: Text(s)),
-                            ],
-                          ),
-                        ),
-                      ),
-                      if ((item.feed?.fresh ?? 0) > 0)
-                        Positioned(
-                          left: 8,
-                          bottom: 8,
-                          child: Badge.count(count: item.feed!.fresh),
-                        ),
-                    ],
+      ),
+      destinations: [
+        for (final (i, section) in destinations.indexed)
+          NavigationRailDestination(
+            icon: Tooltip(
+              message: section.$1,
+              excludeFromSemantics: true,
+              child: destinationIcon(i),
+            ),
+            selectedIcon: Icon(section.$3),
+            label: Text(section.$1),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final useRail = size.width >= 600;
+    final extended =
+        size.width >= 1100 && MediaQuery.textScalerOf(context).scale(16) <= 19;
+    return Scaffold(
+      bottomNavigationBar: useRail
+          ? null
+          : NavigationBar(
+              selectedIndex: tab,
+              animationDuration: motion(context, 320),
+              labelBehavior: size.width < 355
+                  ? NavigationDestinationLabelBehavior.onlyShowSelected
+                  : NavigationDestinationLabelBehavior.alwaysShow,
+              onDestinationSelected: changeTab,
+              destinations: [
+                for (final (i, section) in destinations.indexed)
+                  NavigationDestination(
+                    icon: destinationIcon(i),
+                    selectedIcon: Icon(section.$3),
+                    label: section.$1,
                   ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  item.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 15,
-                    height: 1.28,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  '$site · ${item.status}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white70, fontSize: 12),
-                ),
               ],
             ),
-          );
-        },
-      );
-    },
-  );
-
-  Widget tile(Item item) {
-    final page = widget.history.positions[item.id]?.toInt();
-    return Card(
-      color: panel,
-      margin: const EdgeInsets.only(bottom: 10),
-      child: ListTile(
-        leading: item.cover != null
-            ? SizedBox(width: 42, height: 56, child: BookCover(item))
-            : Icon(
-                item.feed != null
-                    ? Icons.rss_feed
-                    : item.link == null
-                    ? Icons.auto_stories_outlined
-                    : Icons.open_in_new,
-                color: accent,
+      body: SafeArea(
+        bottom: useRail,
+        child: Row(
+          children: [
+            if (useRail) navigationRail(extended),
+            Expanded(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 980),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 18, 18, 0),
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([shelf, widget.history]),
+                      builder: (context, _) {
+                        final items = shelf.items
+                            .where(
+                              (i) =>
+                                  i.matches(query) &&
+                                  (filter == 'Все' || filter == i.status),
+                            )
+                            .toList();
+                        return Reveal(
+                          key: ValueKey(tab),
+                          child: tab == 0
+                              ? library(items)
+                              : ListView(
+                                  key: PageStorageKey('tab$tab'),
+                                  padding: const EdgeInsets.only(bottom: 24),
+                                  children: [
+                                    header(),
+                                    if (fetching)
+                                      const LinearProgressIndicator(),
+                                    if (tab == 3)
+                                      DownloadsView(shelf, widget.history)
+                                    else if (tab == 2)
+                                      Updates(
+                                        shelf,
+                                        widget.history,
+                                        checking
+                                            ? null
+                                            : () => check(manual: true),
+                                        failed,
+                                      )
+                                    else
+                                      catalog(),
+                                  ],
+                                ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
               ),
-        title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-        subtitle: Text(
-          item.feed != null
-              ? '${item.status} · WEBTOON · новых ${item.feed!.fresh}'
-              : '${item.status}  ·  ${item.link?.host ?? "CBZ  ·  ${(page ?? 0) + 1} / ${item.count}"}',
-        ),
-        onTap: () => guard(() => read(item)),
-        trailing: PopupMenuButton<String>(
-          tooltip: 'Статус и удаление',
-          onSelected: (v) => guard(() => change(item, v)),
-          itemBuilder: (_) => [
-            for (final s in [...statuses, 'Удалить'])
-              PopupMenuItem(value: s, child: Text(s)),
+            ),
           ],
         ),
       ),
     );
   }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    bottomNavigationBar: NavigationBar(
-      selectedIndex: tab,
-      onDestinationSelected: (i) => setState(() => tab = i),
-      destinations: const [
-        NavigationDestination(
-          icon: Icon(Icons.collections_bookmark_outlined),
-          label: 'Библиотека',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.explore_outlined),
-          label: 'Каталог',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.notifications_none),
-          label: 'Обновления',
-        ),
-      ],
-    ),
-    body: SafeArea(
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: ListenableBuilder(
-            listenable: Listenable.merge([shelf, widget.history]),
-            builder: (context, _) {
-              final items = shelf.items
-                  .where(
-                    (i) =>
-                        i.matches(query) &&
-                        (filter == 'Все' || filter == i.status),
-                  )
-                  .toList();
-              final demo =
-                  filter == 'Все' &&
-                  'море огней'.contains(query.trim().toLowerCase());
-              return ListView(
-                padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
-                children: [
-                  const Row(
-                    children: [
-                      Icon(Icons.auto_stories_rounded, color: accent),
-                      SizedBox(width: 10),
-                      Text(
-                        'DreamLib',
-                        style: TextStyle(
-                          fontSize: 21,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          ['Библиотека', 'Каталог', 'Обновления'][tab],
-                          style: const TextStyle(
-                            fontSize: 30,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                      if (tab == 0)
-                        IconButton(
-                          tooltip: grid
-                              ? 'Показать списком'
-                              : 'Показать обложки',
-                          icon: Icon(
-                            grid
-                                ? Icons.view_list_outlined
-                                : Icons.grid_view_rounded,
-                          ),
-                          onPressed: () {
-                            setState(() => grid = !grid);
-                            widget.history.settings?.setBool(
-                              'library.grid',
-                              grid,
-                            );
-                          },
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  if (tab == 2)
-                    Updates(
-                      shelf,
-                      checking ? null : () => check(manual: true),
-                      failed,
-                    )
-                  else ...[
-                    if (tab == 0) ...[
-                      if (query.isEmpty && filter == 'Все') resumeCard(),
-                      TextField(
-                        controller: search,
-                        onChanged: (v) => setState(() => query = v),
-                        decoration: InputDecoration(
-                          prefixIcon: const Icon(Icons.search),
-                          hintText: 'Название, жанр или сайт',
-                          filled: true,
-                          fillColor: panel,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(18),
-                            borderSide: BorderSide.none,
-                          ),
-                          suffixIcon: query.isEmpty
-                              ? null
-                              : IconButton(
-                                  icon: const Icon(Icons.close),
-                                  onPressed: () {
-                                    search.clear();
-                                    setState(() => query = '');
-                                  },
-                                ),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            for (final s in ['Все', ...statuses])
-                              Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: ChoiceChip(
-                                  label: Text(s),
-                                  selected: filter == s,
-                                  showCheckmark: false,
-                                  onSelected: (_) => setState(() => filter = s),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ] else
-                      const Text(
-                        'Вставьте ссылку на произведение или главу ReManga и MangaLib. Для WEBTOON доступны подписки на выпуски.',
-                        style: TextStyle(height: 1.55),
-                      ),
-                    const SizedBox(height: 18),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: FilledButton.icon(
-                            onPressed: busy ? null : () => guard(importBook),
-                            icon: const Icon(Icons.file_open_outlined),
-                            label: const Text('Открыть CBZ'),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: busy ? null : () => guard(addLink),
-                            icon: const Icon(Icons.link),
-                            label: const Text('Ссылка'),
-                          ),
-                        ),
-                      ],
-                    ),
-                    if (busy) const LinearProgressIndicator(),
-                    const SizedBox(height: 20),
-                    if (tab == 0) ...[
-                      if (items.isEmpty && !demo)
-                        const Text(
-                          'Ничего не найдено. Измените поиск или фильтр.',
-                        ),
-                      if (grid && items.isNotEmpty)
-                        coverGrid(items)
-                      else
-                        for (final item in items) tile(item),
-                    ] else ...[
-                      Card(
-                        color: panel,
-                        child: ListTile(
-                          leading: const Icon(Icons.rss_feed, color: accent),
-                          title: const Text('WEBTOON Now'),
-                          subtitle: const Text('Пример подписки на выпуски'),
-                          trailing: const Icon(Icons.add_circle_outline),
-                          onTap: () => guard(() => addLink(exampleSeries)),
-                        ),
-                      ),
-                      for (final pair in sources.entries)
-                        Card(
-                          color: panel,
-                          child: ListTile(
-                            title: Text(pair.key),
-                            subtitle: Text(pair.value),
-                            trailing: pair.key == 'WEBTOON'
-                                ? const Icon(Icons.open_in_new)
-                                : TextButton(
-                                    onPressed: () => guard(
-                                      () => addLink(
-                                        pair.key == 'ReManga'
-                                            ? 'https://remanga.org/manga/%3C17.06.2026%3Egenius-mushroom-trainer/main'
-                                            : 'https://mangalib.me/ru/manga/2706--oemojisangjuui',
-                                      ),
-                                    ),
-                                    child: const Text('Пример'),
-                                  ),
-                            onTap: () => guard(
-                              () => external(Uri.https(pair.value, '/')),
-                            ),
-                          ),
-                        ),
-                      const SizedBox(height: 20),
-                    ],
-                    if (demo || tab == 1)
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(22),
-                        child: Material(
-                          color: panel,
-                          child: InkWell(
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => widget.demo),
-                            ),
-                            child: Row(
-                              children: [
-                                Image.asset(
-                                  'assets/1-1.png',
-                                  width: 112,
-                                  height: 164,
-                                  fit: BoxFit.cover,
-                                ),
-                                const Expanded(
-                                  child: Padding(
-                                    padding: EdgeInsets.all(14),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          'В приложении',
-                                          style: TextStyle(color: accent),
-                                        ),
-                                        SizedBox(height: 6),
-                                        Text(
-                                          'Море огней',
-                                          style: TextStyle(
-                                            fontSize: 21,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                        SizedBox(height: 6),
-                                        Text('2 главы · офлайн'),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                const Padding(
-                                  padding: EdgeInsets.only(right: 12),
-                                  child: Icon(Icons.chevron_right),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ],
-              );
-            },
-          ),
-        ),
-      ),
-    ),
-  );
 }
 
 class LinkDialog extends StatefulWidget {

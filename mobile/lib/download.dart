@@ -57,6 +57,16 @@ class Transfer extends ChangeNotifier {
   static Transfer? active;
   static final changes = ValueNotifier(0);
   bool running = false, paused = false, failed = false;
+  bool prefix = false;
+  Future<void> Function()? toggleQueue;
+  bool _queued = false;
+  bool get queued => _queued;
+  set queued(bool value) {
+    if (value == _queued) return;
+    _queued = value;
+    changes.value++;
+  }
+
   int ready = 0;
   bool get complete => ready == pages.length;
   Transfer(this.folder, this.pages, this.origin, {this.load = pageBytes});
@@ -64,8 +74,11 @@ class Transfer extends ChangeNotifier {
   File get meta => File('${folder.path}/pages.json');
   File get done => File('${folder.path}/done');
 
-  static Future<Transfer?> saved(Directory folder) async {
-    if (!await File('${folder.path}/done').exists()) return null;
+  static Future<Transfer?> saved(
+    Directory folder, {
+    bool allowPartial = false,
+  }) async {
+    if (!await File('${folder.path}/pages.json').exists()) return null;
     try {
       final rows = jsonDecode(
         await File('${folder.path}/pages.json').readAsString(),
@@ -77,10 +90,17 @@ class Transfer extends ChangeNotifier {
       ], '');
       for (int i = 0; i < rows.length; i++) {
         if (!await data.page(i).exists() || await data.page(i).length() == 0) {
+          if (await data.done.exists()) await data.done.delete();
+          if (allowPartial && i > 0) {
+            return Transfer(folder, data.pages.take(i).toList(), '')
+              ..ready = i
+              ..prefix = true;
+          }
           return null;
         }
       }
       data.ready = rows.length;
+      if (!await data.done.exists()) await data.done.create();
       return data;
     } catch (_) {
       return null;
@@ -158,12 +178,14 @@ class DownloadButton extends StatelessWidget {
     valueListenable: Transfer.changes,
     builder: (context, _, _) {
       final t = transfer;
-      final other = Transfer.active != null && Transfer.active != t;
+      final waiting = t.queued && !t.running;
       return Tooltip(
-        message: t.complete
+        message: t.prefix
+            ? 'Доступна только часть главы'
+            : t.complete
             ? 'Глава скачана'
-            : other
-            ? 'Другая глава загружается'
+            : waiting
+            ? 'Убрать из очереди'
             : t.running
             ? 'Приостановить загрузку'
             : t.failed
@@ -172,11 +194,9 @@ class DownloadButton extends StatelessWidget {
             ? 'Продолжить загрузку'
             : 'Скачать главу с первой страницы',
         child: TextButton.icon(
-          onPressed: t.complete || other
+          onPressed: t.complete
               ? null
-              : t.running
-              ? t.pause
-              : t.start,
+              : t.toggleQueue ?? (t.running ? t.pause : t.start),
           icon: Icon(
             t.complete
                 ? Icons.offline_pin_outlined
@@ -188,10 +208,12 @@ class DownloadButton extends StatelessWidget {
             size: 20,
           ),
           label: Text(
-            t.complete
+            t.prefix
+                ? 'Часть'
+                : t.complete
                 ? 'Офлайн'
-                : other
-                ? 'Занято'
+                : waiting
+                ? 'В очереди'
                 : '${t.ready}/${t.pages.length}',
           ),
         ),

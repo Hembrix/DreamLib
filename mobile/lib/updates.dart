@@ -4,6 +4,10 @@ import 'package:url_launcher/url_launcher.dart';
 import 'feeds.dart';
 import 'shelf.dart';
 import 'android_updates.dart';
+import 'library.dart';
+import 'chapter_list.dart';
+import 'watched_updates.dart';
+import 'style.dart';
 
 String lastCheck(Feed feed) {
   final t = feed.checked.toLocal();
@@ -122,24 +126,66 @@ class SeriesPage extends StatelessWidget {
 
 class Updates extends StatelessWidget {
   final Shelf shelf;
+  final History history;
   final VoidCallback? check;
   final Set<String> failed;
-  const Updates(this.shelf, this.check, this.failed, {super.key});
+  const Updates(this.shelf, this.history, this.check, this.failed, {super.key});
   @override
   Widget build(BuildContext context) {
     final books = shelf.items.where((i) => i.feed != null).toList();
-    final count = books.fold(0, (n, b) => n + b.feed!.fresh);
+    final count =
+        books.fold(0, (n, b) => n + b.feed!.fresh) +
+        shelf.watched.fold<int>(0, (n, w) => n + w.fresh.length);
+    final total = books.length + shelf.watched.length;
+    Future<void> edit(Future<void> Function() action) async {
+      try {
+        await action();
+        await shelf.reloadWatched();
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Не удалось изменить подписку')),
+          );
+        }
+      }
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (shelf.subscriptions != null) const AndroidControls(),
-        if (books.isEmpty)
-          const Text(
-            'Добавьте серию WEBTOON в каталоге. Здесь появятся выпуски, вышедшие после подписки.',
-            style: TextStyle(height: 1.55),
+        if (total == 0)
+          const Material(
+            color: panel,
+            borderRadius: radius,
+            child: Padding(
+              padding: EdgeInsets.all(22),
+              child: Column(
+                children: [
+                  Icon(
+                    Icons.notifications_none_rounded,
+                    size: 40,
+                    color: accent,
+                  ),
+                  SizedBox(height: 12),
+                  Text(
+                    'Новых глав пока нет',
+                    style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+                  ),
+                  SizedBox(height: 8),
+                  Text(
+                    'Нажмите на колокольчик в списке глав или добавьте подписку WEBTOON в каталоге.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: muted, height: 1.55),
+                  ),
+                ],
+              ),
+            ),
           )
         else ...[
-          Text('Подписок — ${books.length}   ·   Новых выпусков — $count'),
+          Text(
+            'Подписок · $total     Новых глав · $count',
+            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+          ),
           const SizedBox(height: 12),
           FilledButton.icon(
             onPressed: check,
@@ -148,9 +194,31 @@ class Updates extends StatelessWidget {
           ),
           if (check == null) const LinearProgressIndicator(),
           const SizedBox(height: 12),
-          const Text(
-            'Проверяем раз в 6 часов, пока приложение открыто, и при возвращении после перерыва.',
-            style: TextStyle(color: Colors.white70),
+          WatchedUpdates(
+            rows: shelf.watched,
+            onOpen: (watch, row) {
+              final item = shelf.items
+                  .where((i) => i.id == watch.book)
+                  .firstOrNull;
+              if (item != null) {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => ChapterList(
+                      item,
+                      shelf,
+                      history,
+                      initialBranch: watch.branch,
+                      resume: row?.positionKey(item.id),
+                    ),
+                  ),
+                );
+              }
+            },
+            onMark: (watch, id) =>
+                edit(() => shelf.watch!.mark(watch.book, id)),
+            onUnfollow: (watch) =>
+                edit(() => shelf.watch!.unfollow(watch.book)),
           ),
           const SizedBox(height: 18),
           for (final book in books) ...[
@@ -182,6 +250,15 @@ class Updates extends StatelessWidget {
                 child: const Text('Отметить все выпуски серии просмотренными'),
               ),
           ],
+        ],
+        if (shelf.subscriptions != null) ...[
+          const SizedBox(height: 22),
+          const Text(
+            'Настройки проверки',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          const AndroidControls(),
         ],
       ],
     );

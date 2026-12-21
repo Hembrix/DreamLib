@@ -1,10 +1,12 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ReadingOptions {
   bool strip, rtl = false, number = true, mirror = false, light = false;
+  bool keepAwake = false, volumeKeys = false;
   double brightness = 100, width = 100, gap = 0, speed = 48;
   int zones = 0;
   ReadingOptions(this.strip);
@@ -25,6 +27,8 @@ class ReadingOptions {
       ..zones = common['zones'] ?? 0
       ..light = common['light'] ?? false
       ..number = common['number'] ?? true
+      ..keepAwake = common['keepAwake'] ?? false
+      ..volumeKeys = common['volumeKeys'] ?? false
       ..mirror = common['mirror'] ?? false;
   }
 
@@ -39,6 +43,8 @@ class ReadingOptions {
           'zones': zones,
           'light': light,
           'number': number,
+          'keepAwake': keepAwake,
+          'volumeKeys': volumeKeys,
           'mirror': mirror,
         }),
       ),
@@ -196,6 +202,23 @@ class _OptionsPanelState extends State<OptionsPanel> {
               ],
               toggle('Светлый фон', o.light, (v) => o.light = v),
               toggle('Номер страницы', o.number, (v) => o.number = v),
+              if (!kIsWeb &&
+                  defaultTargetPlatform == TargetPlatform.android) ...[
+                toggle(
+                  'Не выключать экран',
+                  o.keepAwake,
+                  (v) => o.keepAwake = v,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Листать кнопками громкости'),
+                  subtitle: const Text(
+                    'Тише — вперёд, громче — назад. Работает только во время чтения.',
+                  ),
+                  value: o.volumeKeys,
+                  onChanged: (v) => edit(() => o.volumeKeys = v),
+                ),
+              ],
               const Divider(),
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 12),

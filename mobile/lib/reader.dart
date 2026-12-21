@@ -9,6 +9,8 @@ import 'package:material_ui/material_ui.dart';
 import 'library.dart';
 import 'download.dart';
 import 'reading_options.dart';
+import 'reader_device.dart';
+import 'style.dart';
 
 class Reader extends StatefulWidget {
   final List<Chapter> chapters;
@@ -118,6 +120,8 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
   final zoom = TransformationController();
   late final Ticker ticker;
   late final AppLifecycleListener life;
+  late final device = ReaderDevice(turn);
+  bool currentRoute = false;
   Duration previous = Duration.zero;
   bool visible = true, zoomed = false;
   bool get playing => ticker.isActive;
@@ -128,13 +132,31 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
     ticker = createTicker(tick);
     life = AppLifecycleListener(
       onInactive: () {
+        device.release();
         stop();
         save();
       },
+      onResume: syncDevice,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) save();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    currentRoute = ModalRoute.of(context)?.isCurrent ?? false;
+    syncDevice();
+  }
+
+  void syncDevice() {
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (currentRoute && (state == null || state == AppLifecycleState.resumed)) {
+      device.activate(keepAwake: o.keepAwake, volumeKeys: o.volumeKeys);
+    } else {
+      device.release();
+    }
   }
 
   void save() {
@@ -236,19 +258,45 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
       ),
     );
 
-    if (mounted && target != null) go(target);
+    if (mounted && target != null) go(target, animate: false);
   }
 
-  void go(int target) {
+  void go(int target, {bool animate = true}) {
     stop();
     if (target < 0 || target >= count) return;
     if (o.strip) {
       final c = scroll!;
-      c.jumpTo(
-        min(layout!.pixels(target.toDouble()), c.position.maxScrollExtent),
+      final next = min(
+        layout!.pixels(target.toDouble()),
+        c.position.maxScrollExtent,
       );
+      // Avoid scrolling through many screens of a tall webtoon image.
+      if (animate &&
+          (next - c.offset).abs() <= c.position.viewportDimension * 1.25) {
+        slide(c, next);
+      } else {
+        c.jumpTo(next);
+      }
     } else {
-      pager!.jumpToPage(target);
+      final duration = motion(context, 235);
+      if (animate && duration != Duration.zero && !zoomed) {
+        pager!.animateToPage(
+          target,
+          duration: duration,
+          curve: Curves.easeOutCubic,
+        );
+      } else {
+        pager!.jumpToPage(target);
+      }
+    }
+  }
+
+  void slide(ScrollController c, double next) {
+    final duration = motion(context, 220);
+    if (duration == Duration.zero) {
+      c.jumpTo(next);
+    } else {
+      c.animateTo(next, duration: duration, curve: Curves.easeOutCubic);
     }
   }
 
@@ -263,15 +311,20 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
       setState(() => visible = !visible);
       return;
     }
+    turn(action);
+  }
+
+  void turn(int action) {
+    if (!mounted || !currentRoute) return;
+    if (playing) stop();
     if (o.strip) {
-      final c = scroll!;
+      final c = scroll;
+      if (c == null || !c.hasClients || !c.position.hasContentDimensions) {
+        return;
+      }
       final next = c.offset + action * c.position.viewportDimension * 0.85;
-      c.animateTo(
-        next.clamp(0.0, c.position.maxScrollExtent),
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOut,
-      );
-    } else {
+      slide(c, next.clamp(0.0, c.position.maxScrollExtent));
+    } else if (pager?.hasClients == true) {
       go(page + action);
     }
   }
@@ -328,6 +381,7 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
 
   @override
   void dispose() {
+    device.release();
     timer?.cancel();
     life.dispose();
     zoom.dispose();
@@ -457,9 +511,17 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
           icon: Icon(reverse ? Icons.chevron_right : Icons.chevron_left),
         ),
         if (o.number)
-          TextButton(
-            onPressed: jumpDialog,
-            child: Text('${page + 1} / $count'),
+          Flexible(
+            child: TextButton(
+              onPressed: jumpDialog,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: AnimatedSwitcher(
+                  duration: motion(context, 155),
+                  child: Text('${page + 1} / $count', key: ValueKey(page)),
+                ),
+              ),
+            ),
           ),
         IconButton(
           tooltip: 'Следующая страница',
@@ -491,39 +553,111 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
       },
       child: Scaffold(
         backgroundColor: o.light ? const Color(0xfffaf7ef) : Colors.black,
-        appBar: visible
-            ? AppBar(
-                title: Text(
-                  widget.files == null && widget.transfer == null
-                      ? '${chapter.id}. ${chapter.name}'
-                      : chapter.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                actions: [
-                  if (widget.transfer != null) DownloadButton(widget.transfer!),
-                ],
-              )
-            : null,
-        bottomNavigationBar: visible
-            ? Material(child: SafeArea(top: false, child: controls))
-            : null,
         body: SafeArea(
-          child: LayoutBuilder(
-            builder: (_, box) => GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: (event) => tap(event, box.biggest),
-              child: NotificationListener<ScrollStartNotification>(
-                onNotification: (n) {
-                  if (n.dragDetails != null) stop();
-                  return false;
-                },
-                child: o.strip ? strip(box) : pages(),
+          child: Column(
+            children: [
+              _ReaderBar(
+                visible: visible,
+                top: true,
+                child: SizedBox(
+                  height: kToolbarHeight,
+                  child: AppBar(
+                    primary: false,
+                    title: Text(
+                      widget.files == null && widget.transfer == null
+                          ? '${chapter.id}. ${chapter.name}'
+                          : chapter.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    actions: [
+                      if (widget.transfer != null)
+                        DownloadButton(widget.transfer!),
+                    ],
+                  ),
+                ),
               ),
-            ),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (_, box) => GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: (event) => tap(event, box.biggest),
+                    child: NotificationListener<ScrollStartNotification>(
+                      onNotification: (n) {
+                        if (n.dragDetails != null) stop();
+                        return false;
+                      },
+                      child: o.strip ? strip(box) : pages(),
+                    ),
+                  ),
+                ),
+              ),
+              _ReaderBar(
+                visible: visible,
+                top: false,
+                child: Material(
+                  color: panel,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (o.number)
+                        ExcludeSemantics(
+                          child: AnimatedMeter((page + 1) / count),
+                        ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 650),
+                          child: controls,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
+    );
+  }
+}
+
+// Each bar slides towards its edge. Hidden controls cannot intercept taps
+// or be reached by TalkBack. The strip keeps its controller and page offset.
+class _ReaderBar extends StatelessWidget {
+  final bool visible, top;
+  final Widget child;
+  const _ReaderBar({
+    required this.visible,
+    required this.top,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final duration = motion(context, 200);
+    if (duration == Duration.zero) {
+      return visible ? child : const SizedBox.shrink();
+    }
+    return TweenAnimationBuilder<double>(
+      duration: duration,
+      curve: Curves.easeOutCubic,
+      tween: Tween(end: visible ? 1.0 : 0.0),
+      child: IgnorePointer(
+        ignoring: !visible,
+        child: ExcludeSemantics(excluding: !visible, child: child),
+      ),
+      builder: (context, value, bar) {
+        if (value == 0) return const SizedBox.shrink();
+        return ClipRect(
+          child: Align(
+            alignment: top ? Alignment.bottomCenter : Alignment.topCenter,
+            heightFactor: value,
+            child: bar,
+          ),
+        );
+      },
     );
   }
 }
