@@ -4,6 +4,9 @@ import 'package:url_launcher/url_launcher.dart';
 import 'feeds.dart';
 import 'shelf.dart';
 import 'android_updates.dart';
+import 'app_update_card.dart';
+import 'app_updates.dart';
+import 'anime_updates.dart';
 import 'library.dart';
 import 'chapter_list.dart';
 import 'watched_updates.dart';
@@ -135,8 +138,10 @@ class Updates extends StatelessWidget {
     final books = shelf.items.where((i) => i.feed != null).toList();
     final count =
         books.fold(0, (n, b) => n + b.feed!.fresh) +
-        shelf.watched.fold<int>(0, (n, w) => n + w.fresh.length);
-    final total = books.length + shelf.watched.length;
+        shelf.watched.fold<int>(0, (n, w) => n + w.fresh.length) +
+        shelf.anime.fresh;
+    final total =
+        books.length + shelf.watched.length + shelf.anime.subscriptions.length;
     Future<void> edit(Future<void> Function() action) async {
       try {
         await action();
@@ -153,6 +158,10 @@ class Updates extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (shelf.subscriptions != null) ...[
+          AppUpdateCard(appUpdates),
+          const SizedBox(height: 18),
+        ],
         if (total == 0)
           const Material(
             color: panel,
@@ -168,12 +177,12 @@ class Updates extends StatelessWidget {
                   ),
                   SizedBox(height: 12),
                   Text(
-                    'Новых глав пока нет',
+                    'Подписок пока нет',
                     style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
                   ),
                   SizedBox(height: 8),
                   Text(
-                    'Нажмите на колокольчик в списке глав или добавьте подписку WEBTOON в каталоге.',
+                    'Нажмите на колокольчик у списка глав или серий. Подписку WEBTOON можно добавить в каталоге.',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: muted, height: 1.55),
                   ),
@@ -183,7 +192,7 @@ class Updates extends StatelessWidget {
           )
         else ...[
           Text(
-            'Подписок · $total     Новых глав · $count',
+            'Подписок · $total     Новых выпусков · $count',
             style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
           ),
           const SizedBox(height: 12),
@@ -194,6 +203,7 @@ class Updates extends StatelessWidget {
           ),
           if (check == null) const LinearProgressIndicator(),
           const SizedBox(height: 12),
+          AnimeUpdates(shelf.anime),
           WatchedUpdates(
             rows: shelf.watched,
             onOpen: (watch, row) {

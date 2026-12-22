@@ -1,8 +1,12 @@
 import 'dart:async';
 
+import 'anime_library.dart';
+import 'anime_screen.dart';
+import 'anilibria.dart';
 import 'feeds.dart';
 import 'updates.dart';
 import 'android_updates.dart';
+import 'app_updates.dart';
 import 'title_source.dart';
 import 'title_page.dart';
 import 'chapter_list.dart';
@@ -40,6 +44,8 @@ class _BooksState extends State<Books> {
   int tab = 0;
   bool busy = false, fetching = false;
   Shelf get shelf => widget.shelf;
+  AnimeLibrary get anime => shelf.anime;
+  AnimeLink? animeStart;
   late final AppLifecycleListener life;
   late final Timer timer;
   final failed = <String>{};
@@ -70,6 +76,7 @@ class _BooksState extends State<Books> {
 
   Future<void> resume() async {
     if (shelf.subscriptions != null) await shelf.reload();
+    if (anime.watch != null) await anime.reload();
     if (mounted) await check();
   }
 
@@ -77,11 +84,13 @@ class _BooksState extends State<Books> {
     if (!notificationOpen.value || !mounted) return;
     notificationOpen.value = false;
     Navigator.of(context).popUntil((route) => route.isFirst);
-    setState(() => tab = 2);
+    setState(() => tab = 3);
     unawaited(shelf.reload());
+    if (anime.watch != null) unawaited(anime.reload());
   }
 
   Future<void> check({bool manual = false}) async {
+    if (!manual && shelf.subscriptions != null) unawaited(appUpdates.check());
     if (checking) return;
     final due = shelf.items
         .where(
@@ -92,9 +101,18 @@ class _BooksState extends State<Books> {
                       const Duration(hours: 6)),
         )
         .toList();
-    if (due.isEmpty && shelf.watched.isEmpty) return;
+    if (due.isEmpty && shelf.watched.isEmpty && anime.subscriptions.isEmpty) {
+      return;
+    }
     setState(() => checking = true);
     try {
+      if (anime.subscriptions.isNotEmpty) {
+        try {
+          await anime.check(force: manual);
+        } catch (_) {
+          if (manual) message('Не удалось проверить новые серии');
+        }
+      }
       if (shelf.watched.isNotEmpty) {
         try {
           await shelf.watch?.sync(force: manual);
@@ -218,6 +236,36 @@ class _BooksState extends State<Books> {
     );
     if (data == null || !mounted) return;
     setState(() => fetching = true);
+    final link = AnimeLink.match(data.$2);
+    if (link != null) {
+      if (link.catalog) {
+        anime.source = link.source;
+        changeTab(2, initial: link);
+        return;
+      }
+      try {
+        final release = await anime.resolve(link);
+        await anime.save(release);
+        if (!mounted) return;
+        anime.source = link.source;
+        changeTab(2);
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => AnimeDetail(
+              anime,
+              release,
+              selected: link.episode ? link.value : null,
+            ),
+          ),
+        );
+      } catch (_) {
+        message(
+          'Не удалось загрузить релиз ${link.source.label}. Проверьте ссылку и сеть.',
+        );
+      }
+      return;
+    }
     final title = TitleSource.match(data.$2);
     if (title != null && data.$3) {
       TitleInfo? info;
@@ -376,7 +424,9 @@ class _BooksState extends State<Books> {
                 ListTile(
                   leading: const Icon(Icons.link_rounded, color: accent),
                   title: const Text('По ссылке'),
-                  subtitle: const Text('ReManga, MangaLib, WEBTOON и закладки'),
+                  subtitle: const Text(
+                    'ReManga, MangaLib, WEBTOON, AniLibria, Dream Cast',
+                  ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.pop(ctx, 1),
                 ),
@@ -942,7 +992,43 @@ class _BooksState extends State<Books> {
             ),
           ),
         ),
-      const SizedBox(height: 16),
+      for (final provider in AnimeSource.values)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Material(
+            borderRadius: radius,
+            color: panel,
+            clipBehavior: Clip.antiAlias,
+            child: ListTile(
+              contentPadding: const EdgeInsets.fromLTRB(14, 7, 10, 7),
+              leading: const CircleAvatar(
+                backgroundColor: accent,
+                child: Icon(Icons.live_tv_rounded, color: ink),
+              ),
+              title: Text(
+                provider.label,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                provider == AnimeSource.dreamCast
+                    ? 'Аниме · каталог и расписание'
+                    : 'Аниме · встроенный плеер',
+                style: const TextStyle(fontSize: 12, color: muted),
+              ),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () {
+                anime.source = provider;
+                changeTab(
+                  2,
+                  initial: provider == AnimeSource.dreamCast
+                      ? AnimeLink.match(Uri.https(dreamCastHost, '/'))
+                      : null,
+                );
+              },
+            ),
+          ),
+        ),
+      const SizedBox(height: 6),
       demoTile(),
     ],
   );
@@ -1141,9 +1227,12 @@ class _BooksState extends State<Books> {
     );
   }
 
-  void changeTab(int i) {
+  void changeTab(int i, {AnimeLink? initial}) {
     FocusScope.of(context).unfocus();
-    setState(() => tab = i);
+    setState(() {
+      tab = i;
+      animeStart = initial;
+    });
   }
 
   static const destinations = [
@@ -1153,6 +1242,7 @@ class _BooksState extends State<Books> {
       Icons.collections_bookmark_rounded,
     ),
     ('Каталог', Icons.explore_outlined, Icons.explore_rounded),
+    ('Аниме', Icons.smart_display_outlined, Icons.smart_display_rounded),
     (
       'Обновления',
       Icons.notifications_none_rounded,
@@ -1163,7 +1253,30 @@ class _BooksState extends State<Books> {
 
   Widget destinationIcon(int i) {
     final icon = Icon(destinations[i].$2);
-    if (i != 3) return icon;
+    if (i == 3) {
+      return ListenableBuilder(
+        listenable: Listenable.merge([
+          shelf,
+          anime,
+          if (shelf.subscriptions != null) appUpdates,
+        ]),
+        builder: (_, _) {
+          final count =
+              (shelf.subscriptions != null && appUpdates.available ? 1 : 0) +
+              anime.fresh +
+              shelf.watched.fold<int>(0, (n, w) => n + w.fresh.length) +
+              shelf.items.fold<int>(0, (n, b) => n + (b.feed?.fresh ?? 0));
+          return Badge.count(
+            count: count,
+            isLabelVisible: count > 0,
+            backgroundColor: accent,
+            textColor: ink,
+            child: icon,
+          );
+        },
+      );
+    }
+    if (i != 4) return icon;
     return ListenableBuilder(
       listenable: shelf.queue,
       builder: (_, _) => Badge.count(
@@ -1194,11 +1307,13 @@ class _BooksState extends State<Books> {
           ? NavigationRailLabelType.all
           : NavigationRailLabelType.none,
       selectedLabelTextStyle: const TextStyle(
+        fontFamily: 'Roboto',
         fontSize: 11,
         color: accent,
         fontWeight: FontWeight.w700,
       ),
       unselectedLabelTextStyle: const TextStyle(
+        fontFamily: 'Roboto',
         fontSize: 11,
         color: muted,
         fontWeight: FontWeight.w500,
@@ -1251,7 +1366,9 @@ class _BooksState extends State<Books> {
           : NavigationBar(
               selectedIndex: tab,
               animationDuration: motion(context, 320),
-              labelBehavior: size.width < 355
+              labelBehavior:
+                  size.width < 385 ||
+                      MediaQuery.textScalerOf(context).scale(11) > 12
                   ? NavigationDestinationLabelBehavior.onlyShowSelected
                   : NavigationDestinationLabelBehavior.alwaysShow,
               onDestinationSelected: changeTab,
@@ -1276,7 +1393,11 @@ class _BooksState extends State<Books> {
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(18, 18, 18, 0),
                     child: ListenableBuilder(
-                      listenable: Listenable.merge([shelf, widget.history]),
+                      listenable: Listenable.merge([
+                        shelf,
+                        widget.history,
+                        anime,
+                      ]),
                       builder: (context, _) {
                         final items = shelf.items
                             .where(
@@ -1289,6 +1410,12 @@ class _BooksState extends State<Books> {
                           key: ValueKey(tab),
                           child: tab == 0
                               ? library(items)
+                              : tab == 2
+                              ? AnimeScreen(
+                                  anime,
+                                  header(),
+                                  initial: animeStart,
+                                )
                               : ListView(
                                   key: PageStorageKey('tab$tab'),
                                   padding: const EdgeInsets.only(bottom: 24),
@@ -1296,9 +1423,9 @@ class _BooksState extends State<Books> {
                                     header(),
                                     if (fetching)
                                       const LinearProgressIndicator(),
-                                    if (tab == 3)
+                                    if (tab == 4)
                                       DownloadsView(shelf, widget.history)
-                                    else if (tab == 2)
+                                    else if (tab == 3)
                                       Updates(
                                         shelf,
                                         widget.history,
@@ -1340,10 +1467,12 @@ class _LinkDialogState extends State<LinkDialog> {
       TitleSource.match(Uri.tryParse(url.trim()) ?? Uri());
   bool get available =>
       Webtoon.match(Uri.tryParse(url.trim()) ?? Uri()) != null;
+  AnimeLink? get animeLink => AnimeLink.match(Uri.tryParse(url.trim()));
+  bool get anime => animeLink != null;
   String? error;
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Ссылка на книгу'),
+    title: Text(anime ? 'Ссылка на аниме' : 'Ссылка на книгу'),
     content: SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1361,14 +1490,23 @@ class _LinkDialogState extends State<LinkDialog> {
               errorText: error,
             ),
           ),
-          TextField(
-            onChanged: (v) => name = v,
-            decoration: const InputDecoration(
-              labelText: 'Название (необязательно)',
+          if (!anime)
+            TextField(
+              onChanged: (v) => name = v,
+              decoration: const InputDecoration(
+                labelText: 'Название (необязательно)',
+              ),
             ),
-          ),
           const SizedBox(height: 16),
-          if (available)
+          if (anime)
+            Text(
+              animeLink!.catalog
+                  ? (animeLink!.schedule
+                        ? 'Откроем расписание Dream Cast по дням недели.'
+                        : 'Откроем каталог Dream Cast с поиском по названию.')
+                  : '${animeLink!.source.label} · Добавим в «Мои аниме» обложку, описание и опубликованные серии.',
+            )
+          else if (available)
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Следить за выпусками'),
@@ -1405,7 +1543,9 @@ class _LinkDialogState extends State<LinkDialog> {
           }
         },
         child: Text(
-          title != null
+          animeLink?.catalog == true
+              ? 'Открыть'
+              : title != null || anime
               ? 'Добавить'
               : available && subscribe
               ? 'Подписаться'

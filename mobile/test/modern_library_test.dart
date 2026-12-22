@@ -71,16 +71,19 @@ void main() {
                       const [
                         'Библиотека',
                         'Каталог',
+                        'Аниме',
                         'Обновления',
                         'Загрузки',
                       ].contains(w.data),
                 ),
               );
-        expect(tabs, findsNWidgets(4));
+        expect(tabs, findsNWidgets(5));
         await tap(tabs.at(1));
         expect(find.text('Вставить ссылку'), findsOneWidget);
         expect(find.text('MangaLib'), findsOneWidget);
-        await tap(tabs.at(3));
+        await tap(tabs.at(2));
+        expect(find.text('Новые серии'), findsOneWidget);
+        await tap(tabs.at(4));
         expect(find.text('Очередь · 0'), findsOneWidget);
         expect(find.text('На устройстве'), findsOneWidget);
         await tap(tabs.first);

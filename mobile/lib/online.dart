@@ -95,9 +95,14 @@ Future<Uint8List> readPublic(
   String origin, {
   int limit = 8 * 1024 * 1024,
   bool image = false,
+  Map<String, String>? form,
+  Map<String, String> headers = const {},
 }) async {
   Future<Uint8List> run() async {
-    final req = http.Request('GET', url)..followRedirects = false;
+    final req = http.Request(form == null ? 'GET' : 'POST', url)
+      ..followRedirects = false
+      ..headers.addAll(headers);
+    if (form != null) req.bodyFields = form;
     req.headers['Referer'] = '$origin/';
     final res = await client.send(req).timeout(const Duration(seconds: 22));
     if (res.statusCode != 200 ||

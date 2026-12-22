@@ -4,6 +4,8 @@ import 'feeds.dart';
 import 'title_source.dart';
 import 'download_queue.dart';
 import 'chapter_watch.dart';
+import 'anime_library.dart';
+import 'anime_watch.dart';
 import 'android_subscriptions.dart';
 
 import 'package:archive/archive.dart';
@@ -112,8 +114,10 @@ class Shelf extends ChangeNotifier {
   final Database db;
   final AndroidSubscriptions? subscriptions;
   final ChapterWatch? watch;
+  final AnimeWatch? animeWatch;
+  late final AnimeLibrary anime = AnimeLibrary(db, watch: animeWatch);
   List<WatchState> watched = [];
-  Shelf(this.db, {this.subscriptions, this.watch});
+  Shelf(this.db, {this.subscriptions, this.watch, this.animeWatch});
   WatchState? watchedBook(String id) =>
       watched.where((w) => w.book == id).firstOrNull;
   Future<void> reloadWatched() async {
@@ -133,6 +137,7 @@ class Shelf extends ChangeNotifier {
       db,
       subscriptions: android ? await AndroidSubscriptions.open() : null,
       watch: android ? await ChapterWatch.open() : null,
+      animeWatch: android ? await AnimeWatch.open() : null,
     );
     if (android) {
       for (final r in await shelf.store.find(db)) {
@@ -142,6 +147,7 @@ class Shelf extends ChangeNotifier {
       }
     }
     await shelf.reload();
+    if (android) await shelf.anime.reload();
     await shelf.queue.restore(
       shelf.items.where((i) => i.source != null).map((i) => i.id).toSet(),
     );

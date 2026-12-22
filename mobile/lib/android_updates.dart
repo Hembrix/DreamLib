@@ -6,6 +6,8 @@ import 'package:workmanager/workmanager.dart';
 
 import 'android_subscriptions.dart';
 import 'chapter_watch.dart';
+import 'anime_watch.dart';
+import 'app_updates.dart';
 import 'feeds.dart';
 
 const job = 'dreamlib.rss';
@@ -76,12 +78,43 @@ Future<int> syncDue(
   return added;
 }
 
+Future<void> _checkApp(SharedPreferencesAsync prefs) async {
+  final updates = AppUpdates(background: true, prefs: prefs);
+  try {
+    await updates.check();
+    if (await prefs.getBool(backgroundKey) != true ||
+        await prefs.getBool(alertsKey) != true) {
+      return;
+    }
+    await updates.notifyNewVersion((version) async {
+      await initAlerts();
+      await FlutterLocalNotificationsPlugin().show(
+        id: 2,
+        title: 'Доступна DreamLib $version',
+        body: 'Открыть обновления приложения',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'app_updates',
+            'Обновления приложения',
+            icon: 'ic_book',
+          ),
+        ),
+      );
+    });
+  } catch (_) {
+    // A failed app check or a denied notification must not stop subscriptions.
+  } finally {
+    updates.dispose();
+  }
+}
+
 @pragma('vm:entry-point')
 void callbackDispatcher() {
   Workmanager().executeTask((task, input) async {
     if (task != job) return true;
     final prefs = SharedPreferencesAsync();
     if (await prefs.getBool(backgroundKey) != true) return true;
+    await _checkApp(prefs);
     final store = await AndroidSubscriptions.open();
     var count = await syncDue(store, DateTime.now());
     final watch = await ChapterWatch.open();
@@ -90,14 +123,20 @@ void callbackDispatcher() {
     } finally {
       await watch.close();
     }
+    final anime = await AnimeWatch.open();
+    try {
+      count += await anime.sync();
+    } finally {
+      await anime.close();
+    }
     if (count > 0 &&
         await prefs.getBool(backgroundKey) == true &&
         await prefs.getBool(alertsKey) == true) {
       await initAlerts();
       await FlutterLocalNotificationsPlugin().show(
         id: 1,
-        title: 'Новые выпуски в DreamLib',
-        body: 'Найдено выпусков: $count. Открыть обновления',
+        title: 'Обновления DreamLib',
+        body: 'Новых глав и серий · $count',
         notificationDetails: const NotificationDetails(
           android: AndroidNotificationDetails(
             'new_chapters',
@@ -176,7 +215,7 @@ class _AndroidControlsState extends State<AndroidControls> {
         contentPadding: EdgeInsets.zero,
         title: const Text('Проверять в фоне'),
         subtitle: const Text(
-          'Примерно раз в 6 часов при наличии сети. Время запуска выбирает Android.',
+          'Подписки — примерно раз в 6 часов. Новая версия приложения — раз в сутки, если включена автопроверка. Время выбирает Android.',
         ),
         value: background,
         onChanged: busy ? null : (v) => change(v),
@@ -184,7 +223,7 @@ class _AndroidControlsState extends State<AndroidControls> {
       if (background)
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Уведомлять о новых выпусках'),
+          title: const Text('Уведомлять о новых выпусках и версиях'),
           value: alerts,
           onChanged: busy ? null : (v) => change(v, notifications: true),
         ),

@@ -27,6 +27,7 @@ ThemeData dreamTheme() {
         outlineVariant: const Color(0xff30313c),
       );
   return ThemeData(
+    fontFamily: 'Roboto',
     colorScheme: colors,
     scaffoldBackgroundColor: background,
     splashFactory: InkRipple.splashFactory,
@@ -36,6 +37,7 @@ ThemeData dreamTheme() {
       scrolledUnderElevation: 0,
       centerTitle: false,
       titleTextStyle: TextStyle(
+        fontFamily: 'Roboto',
         color: Colors.white,
         fontSize: 19,
         fontWeight: FontWeight.w700,
@@ -63,7 +65,11 @@ ThemeData dreamTheme() {
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         minimumSize: const Size(0, 48),
-        textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+        textStyle: const TextStyle(
+          fontFamily: 'Roboto',
+          fontWeight: FontWeight.w700,
+          fontSize: 15,
+        ),
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.all(Radius.circular(15)),
         ),
@@ -88,6 +94,7 @@ ThemeData dreamTheme() {
       indicatorColor: const Color(0xff393050),
       labelTextStyle: WidgetStateProperty.resolveWith(
         (states) => TextStyle(
+          fontFamily: 'Roboto',
           fontSize: 11,
           fontWeight: FontWeight.w600,
           color: states.contains(WidgetState.selected) ? accent : muted,

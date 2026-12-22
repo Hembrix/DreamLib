@@ -1,6 +1,7 @@
-param([switch]$SplitRelease)
+param([switch]$SplitRelease, [switch]$Release)
 
 $ErrorActionPreference = 'Stop'
+if ($SplitRelease -and $Release) { throw 'Choose either -Release or -SplitRelease' }
 $root = Split-Path -Parent $PSScriptRoot
 $env:JAVA_HOME = Join-Path $root '.tools/jdk'
 $env:ANDROID_HOME = Join-Path $root '.tools/sdk'
@@ -11,12 +12,16 @@ Push-Location (Join-Path $root 'mobile')
 try {
     if ($SplitRelease) {
         flutter.bat build apk --release --split-per-abi
+    } elseif ($Release) {
+        flutter.bat build apk --release
     } else {
         flutter.bat build apk --debug
     }
     if ($LASTEXITCODE -ne 0) { throw 'Android build failed' }
     if ($SplitRelease) {
         Get-ChildItem -Path 'build/app/outputs/flutter-apk/app-*-release.apk'
+    } elseif ($Release) {
+        Get-Item -LiteralPath 'build/app/outputs/flutter-apk/app-release.apk'
     } else {
         Get-Item -LiteralPath 'build/app/outputs/flutter-apk/app-debug.apk'
     }

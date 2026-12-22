@@ -1,5 +1,6 @@
 package app.dreamlib.dreamlib
 
+import android.content.Intent
 import android.view.KeyEvent
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
@@ -7,12 +8,27 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var video: VideoBridge? = null
+    private var appChannel: MethodChannel? = null
     private var readerChannel: MethodChannel? = null
     private var volumeKeys = false
     private var ownsScreenFlag = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        video = VideoBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        appChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "app.dreamlib/app").also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "version" -> {
+                        @Suppress("DEPRECATION")
+                        val info = packageManager.getPackageInfo(packageName, 0)
+                        result.success(info.versionName)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
         readerChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "app.dreamlib/reader"
@@ -61,7 +77,16 @@ class MainActivity : FlutterActivity() {
         super.onPause()
     }
 
+    @Deprecated("Bridges the native player result to Flutter")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (video?.onResult(requestCode) != true) super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        video?.detach()
+        video = null
+        appChannel?.setMethodCallHandler(null)
+        appChannel = null
         configureReader(false, false)
         readerChannel?.setMethodCallHandler(null)
         readerChannel = null

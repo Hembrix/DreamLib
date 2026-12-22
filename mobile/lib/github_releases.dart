@@ -1,0 +1,147 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+import 'package:pub_semver/pub_semver.dart';
+
+const _project = 'Hembrix/DreamLib';
+const _invalid = FormatException('Не удалось проверить данные выпуска');
+final _tagPattern = RegExp(r'^v?(\d{1,5}\.\d{1,5}\.\d{1,5})$');
+
+class AppRelease {
+  final String tag;
+  final Version version;
+  final String? file;
+  final int? bytes;
+
+  AppRelease._(this.tag, this.version, this.file, this.bytes);
+
+  Uri get page => Uri.https('github.com', '/$_project/releases/tag/$tag');
+  Uri? get apk => file == null
+      ? null
+      : Uri.https('github.com', '/$_project/releases/download/$tag/$file');
+
+  static Version _parse(String tag) {
+    final raw = _tagPattern.firstMatch(tag)?.group(1);
+    if (raw == null) throw _invalid;
+    final value = Version.parse(raw);
+    if ('${value.major}.${value.minor}.${value.patch}' != raw) throw _invalid;
+    return value;
+  }
+
+  static bool _universal(String name, Version version) => {
+    'DreamLib-$version.apk',
+    'DreamLib-v$version.apk',
+    'DreamLib.apk',
+    'app-release.apk',
+  }.contains(name);
+
+  // The download target is always derived locally, never taken from release
+  // notes or a URL supplied by the server, preferences or an incoming intent.
+  factory AppRelease.fromGitHub(Object? raw) {
+    if (raw is! Map ||
+        raw['draft'] != false ||
+        raw['prerelease'] != false ||
+        raw['tag_name'] is! String ||
+        raw['assets'] is! List) {
+      throw _invalid;
+    }
+    final tag = raw['tag_name'] as String;
+    final version = _parse(tag);
+    final entry = AppRelease._(tag, version, null, null);
+    if (raw['html_url'] != entry.page.toString()) throw _invalid;
+    for (final asset in raw['assets'] as List) {
+      if (asset is! Map || asset['state'] != 'uploaded') continue;
+      final name = asset['name'], size = asset['size'];
+      if (name is! String ||
+          !_universal(name, version) ||
+          size is! int ||
+          size <= 0) {
+        continue;
+      }
+      final candidate = AppRelease._(tag, version, name, size);
+      if (asset['browser_download_url'] == candidate.apk.toString()) {
+        return candidate;
+      }
+    }
+    // A release may only contain split APKs. Let the user choose on GitHub.
+    return entry;
+  }
+
+  factory AppRelease.fromCache(Map data) {
+    final tag = data['tag'] as String;
+    final version = _parse(tag);
+    final file = data['file'];
+    final size = data['bytes'];
+    if (file is String &&
+        _universal(file, version) &&
+        size is int &&
+        size > 0) {
+      return AppRelease._(tag, version, file, size);
+    }
+    return AppRelease._(tag, version, null, null);
+  }
+
+  Map<String, Object> toMap() => {'tag': tag, 'file': ?file, 'bytes': ?bytes};
+}
+
+class ReleaseCheck {
+  final AppRelease? release;
+  final String? etag;
+  const ReleaseCheck(this.release, [this.etag]);
+}
+
+class GitHubReleases {
+  static final latest = Uri.https(
+    'api.github.com',
+    '/repos/$_project/releases/latest',
+  );
+  static final page = Uri.https('github.com', '/$_project/releases');
+  static const _limit = 512 * 1024;
+  final http.Client Function() client;
+  const GitHubReleases({this.client = http.Client.new});
+
+  static bool validEtag(String? tag) =>
+      tag != null &&
+      tag.length <= 180 &&
+      RegExp(r'^(?:W/)?"[a-zA-Z0-9._:-]+"$').hasMatch(tag);
+
+  Future<ReleaseCheck> check({ReleaseCheck? previous}) async {
+    final client = this.client();
+    try {
+      return await _read(client, previous).timeout(const Duration(seconds: 15));
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<ReleaseCheck> _read(http.Client client, ReleaseCheck? previous) async {
+    final condition = previous?.release != null && validEtag(previous?.etag);
+    final req = http.Request('GET', latest)..followRedirects = false;
+    req.headers.addAll({
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'DreamLib-Android',
+      if (condition) 'If-None-Match': previous!.etag!,
+    });
+    final response = await client.send(req);
+    if (response.statusCode == 304 && condition) return previous!;
+    if (response.statusCode == 404 && previous?.release == null) {
+      return const ReleaseCheck(null);
+    }
+    if (response.statusCode != 200 || (response.contentLength ?? 0) > _limit) {
+      throw _invalid;
+    }
+    final bytes = BytesBuilder(copy: false);
+    await for (final part in response.stream) {
+      if (bytes.length + part.length > _limit) throw _invalid;
+      bytes.add(part);
+    }
+    final body = jsonDecode(utf8.decode(bytes.takeBytes()));
+    final etag = response.headers['etag'];
+    return ReleaseCheck(
+      AppRelease.fromGitHub(body),
+      validEtag(etag) ? etag : null,
+    );
+  }
+}
