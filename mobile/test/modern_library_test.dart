@@ -35,12 +35,7 @@ void main() {
             theme: dreamTheme(),
             home: MediaQuery(
               data: MediaQueryData(size: size, disableAnimations: reduced),
-              child: Books(
-                shelf,
-                History((_, _) async {}),
-                const SizedBox(),
-                const [],
-              ),
+              child: Books(shelf, History((_, _) async {})),
             ),
           ),
         );

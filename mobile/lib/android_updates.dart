@@ -4,12 +4,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
-import 'android_subscriptions.dart';
 import 'chapter_watch.dart';
 import 'anime_watch.dart';
 import 'app_updates.dart';
-import 'feeds.dart';
 
+// Keep WorkManager's unique task name and stored preferences across upgrades.
 const job = 'dreamlib.rss';
 const backgroundKey = 'rss.background';
 const alertsKey = 'rss.alerts';
@@ -56,28 +55,6 @@ Future<void> startAndroid() async {
   }
 }
 
-Future<int> syncDue(
-  AndroidSubscriptions store,
-  DateTime now, {
-  SeriesSource? Function(Uri) resolve = Webtoon.match,
-}) async {
-  var added = 0;
-  for (final row in await store.rows()) {
-    final old = Feed.fromMap(row['feed'] as Map);
-    if (now.difference(old.checked) < period) continue;
-    final source = resolve(Uri.parse(row['url'] as String));
-    if (source == null || source.key != row['id']) continue;
-    try {
-      final update = await source.fetch();
-      added += await store.edit(source.key, (current) => update.merge(current));
-    } catch (_) {
-      // A broken source must not prevent checking other series.
-      continue;
-    }
-  }
-  return added;
-}
-
 Future<void> _checkApp(SharedPreferencesAsync prefs) async {
   final updates = AppUpdates(background: true, prefs: prefs);
   try {
@@ -115,8 +92,7 @@ void callbackDispatcher() {
     final prefs = SharedPreferencesAsync();
     if (await prefs.getBool(backgroundKey) != true) return true;
     await _checkApp(prefs);
-    final store = await AndroidSubscriptions.open();
-    var count = await syncDue(store, DateTime.now());
+    var count = 0;
     final watch = await ChapterWatch.open();
     try {
       count += await watch.sync();

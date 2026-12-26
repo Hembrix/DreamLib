@@ -1,38 +1,6 @@
 import 'package:flutter/foundation.dart';
-import 'package:html/parser.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
-
-class Chapter {
-  final String id, name;
-  final List<String> pages;
-  Chapter(this.id, this.name, this.pages);
-}
-
-List<Chapter> chaptersFromHtml(String source) {
-  final ids = <String>{};
-  final chapters = parse(source)
-      .querySelectorAll('section[data-id]')
-      .map((section) {
-        final id = section.attributes['data-id']!;
-        final name = section.querySelector('h2')?.text.trim() ?? '';
-        final pages = section
-            .querySelectorAll('img')
-            .map((img) => img.attributes['src'] ?? '')
-            .toList();
-        if (id.isEmpty ||
-            !ids.add(id) ||
-            name.isEmpty ||
-            pages.isEmpty ||
-            pages.any((p) => !RegExp(r'^[0-9]+-[0-9]+\.png$').hasMatch(p))) {
-          throw const FormatException('Некорректная глава');
-        }
-        return Chapter(id, name, pages);
-      })
-      .toList();
-  if (chapters.isEmpty) throw const FormatException('Нет глав');
-  return chapters;
-}
 
 // Offset is measured in page heights so it survives viewport changes.
 class History extends ChangeNotifier {

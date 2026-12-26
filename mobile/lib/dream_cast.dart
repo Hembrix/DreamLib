@@ -163,7 +163,7 @@ class DreamCast {
           'Accept': form == null ? 'text/html' : 'application/json',
           'Accept-Language': 'ru,en;q=0.5',
           'User-Agent':
-              'DreamLib/0.7.0 (Android; +https://github.com/Hembrix/DreamLib)',
+              'DreamLib/0.8.0 (Android; +https://github.com/Hembrix/DreamLib)',
           if (form != null) ...{
             'X-Requested-With': 'XMLHttpRequest',
             'Origin': _origin,

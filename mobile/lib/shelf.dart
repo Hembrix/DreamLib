@@ -1,12 +1,10 @@
 import 'dart:convert';
 
-import 'feeds.dart';
 import 'title_source.dart';
 import 'download_queue.dart';
 import 'chapter_watch.dart';
 import 'anime_library.dart';
 import 'anime_watch.dart';
-import 'android_subscriptions.dart';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
@@ -18,11 +16,6 @@ import 'package:sembast_web/sembast_web.dart';
 import 'native.dart' if (dart.library.js_interop) 'browser.dart';
 
 const maxArchive = 32 * 1024 * 1024;
-const sources = {
-  'ReManga': 'remanga.org',
-  'MangaLib': 'mangalib.me',
-  'WEBTOON': 'www.webtoons.com',
-};
 
 Uri parseLink(String input) {
   final uri = Uri.tryParse(input.trim());
@@ -87,7 +80,6 @@ class Item {
   final Uint8List? bytes;
   final int count;
   final String status;
-  final Feed? feed;
   final Uint8List? cover;
   final TitleInfo? info;
   final List<Uri> chapters;
@@ -96,7 +88,6 @@ class Item {
     this.id,
     this.title, {
     this.link,
-    this.feed,
     this.bytes,
     this.cover,
     this.info,
@@ -112,12 +103,12 @@ class Item {
 
 class Shelf extends ChangeNotifier {
   final Database db;
-  final AndroidSubscriptions? subscriptions;
+  final bool android;
   final ChapterWatch? watch;
   final AnimeWatch? animeWatch;
   late final AnimeLibrary anime = AnimeLibrary(db, watch: animeWatch);
   List<WatchState> watched = [];
-  Shelf(this.db, {this.subscriptions, this.watch, this.animeWatch});
+  Shelf(this.db, {this.android = false, this.watch, this.animeWatch});
   WatchState? watchedBook(String id) =>
       watched.where((w) => w.book == id).firstOrNull;
   Future<void> reloadWatched() async {
@@ -135,17 +126,10 @@ class Shelf extends ChangeNotifier {
     final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
     final shelf = Shelf(
       db,
-      subscriptions: android ? await AndroidSubscriptions.open() : null,
+      android: android,
       watch: android ? await ChapterWatch.open() : null,
       animeWatch: android ? await AnimeWatch.open() : null,
     );
-    if (android) {
-      for (final r in await shelf.store.find(db)) {
-        if (r.value['feed'] == null) continue;
-        await shelf.subscriptions!.add(r.key, r.value);
-        await shelf.store.record(r.key).delete(db);
-      }
-    }
     await shelf.reload();
     if (android) await shelf.anime.reload();
     await shelf.queue.restore(
@@ -160,14 +144,12 @@ class Shelf extends ChangeNotifier {
       db,
       finder: Finder(sortOrders: [SortOrder('time', false)]),
     );
-    final rows = [
-      for (final r in records) {...r.value, "id": r.key},
-      if (subscriptions != null) ...await subscriptions!.rows(),
-    ];
-    rows.sort((a, b) => (b["time"] as int).compareTo(a["time"] as int));
-    items = rows.map((v) {
+    // Older builds stored feed subscriptions alongside books. Leave their
+    // records untouched and keep them out of the library on upgrade.
+    items = records.where((r) => r.value['feed'] == null).map((r) {
+      final v = r.value;
       return Item(
-        v["id"] as String,
+        r.key,
         v['title'] as String,
         link: v['url'] == null ? null : parseLink(v['url'] as String),
         bytes: (v['file'] as Blob?)?.bytes,
@@ -179,7 +161,6 @@ class Shelf extends ChangeNotifier {
         ],
         count: v['count'] as int? ?? 0,
         status: v['status'] as String,
-        feed: v['feed'] == null ? null : Feed.fromMap(v['feed'] as Map),
       );
     }).toList();
     notifyListeners();
@@ -264,65 +245,13 @@ class Shelf extends ChangeNotifier {
   }
 
   Future<void> status(Item item, String value) async {
-    if (item.feed != null && subscriptions != null) {
-      await subscriptions!.status(item.id, value);
-    } else {
-      await store.record(item.id).update(db, {'status': value});
-    }
+    await store.record(item.id).update(db, {'status': value});
     await reload();
   }
 
   Future<void> remove(Item item) async {
     if (item.source != null) await watch?.unfollow(item.id);
-    if (item.feed != null && subscriptions != null) {
-      await subscriptions!.remove(item.id);
-    } else {
-      await store.record(item.id).delete(db);
-    }
+    await store.record(item.id).delete(db);
     await reload();
   }
-
-  Future<bool> subscribe(SeriesSource source, String alias) async {
-    if (items.any((i) => i.id == source.key)) return false;
-    final feed = await source.fetch();
-    final row = <String, Object>{
-      'title': alias.trim().isEmpty ? feed.title : alias.trim(),
-      'time': DateTime.now().millisecondsSinceEpoch,
-      'status': 'В планах',
-      'url': source.series.toString(),
-      'feed': feed.toMap(),
-    };
-    if (subscriptions != null) {
-      final added = await subscriptions!.add(source.key, row);
-      await reload();
-      return added;
-    }
-    final added = await store.record(source.key).add(db, row);
-    await reload();
-    return added != null;
-  }
-
-  Future<void> _editFeed(String key, Feed Function(Feed) edit) async {
-    if (subscriptions != null) {
-      await subscriptions!.edit(key, edit);
-      await reload();
-      return;
-    }
-    final record = store.record(key);
-    await db.transaction((txn) async {
-      final row = await record.get(txn);
-      if (row == null || row['feed'] == null) return;
-      final feed = edit(Feed.fromMap(row['feed'] as Map));
-      await record.update(txn, {'feed': feed.toMap()});
-    });
-    await reload();
-  }
-
-  Future<void> refresh(SeriesSource source) async {
-    final update = await source.fetch();
-    await _editFeed(source.key, (old) => update.merge(old));
-  }
-
-  Future<void> mark(Item item, [String? episode]) =>
-      _editFeed(item.id, (feed) => feed.markRead(episode));
 }

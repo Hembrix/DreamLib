@@ -1,10 +1,6 @@
-import 'reader.dart';
 import 'style.dart';
 import 'android_updates.dart';
 
-import 'dart:math';
-
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'library.dart';
@@ -18,196 +14,19 @@ Future<void> main() async {
   } catch (e) {
     debugPrint("Android background service unavailable: $e");
   }
-  final chapters = chaptersFromHtml(
-    await rootBundle.loadString('assets/index.html'),
-  );
   final history = await History.open();
-  runApp(DreamLib(chapters, history, shelf: await Shelf.open()));
+  runApp(DreamLib(history, shelf: await Shelf.open()));
 }
 
 class DreamLib extends StatelessWidget {
-  final List<Chapter> chapters;
   final History history;
-  final Shelf? shelf;
-  const DreamLib(this.chapters, this.history, {this.shelf, super.key});
+  final Shelf shelf;
+  const DreamLib(this.history, {required this.shelf, super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'DreamLib',
     debugShowCheckedModeBanner: false,
     theme: dreamTheme(),
-    home: shelf == null
-        ? Library(chapters, history)
-        : Books(shelf!, history, Library(chapters, history), chapters),
-  );
-}
-
-class Library extends StatelessWidget {
-  final List<Chapter> chapters;
-  final History history;
-  const Library(this.chapters, this.history, {super.key});
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: ListenableBuilder(
-        listenable: history,
-        builder: (context, _) {
-          final current = chapters.indexWhere((c) => c.id == history.last);
-          void read(int index) => Navigator.push(
-            context,
-            MaterialPageRoute(builder: (_) => Reader(chapters, index, history)),
-          );
-          final cover = ClipRRect(
-            borderRadius: BorderRadius.circular(24),
-            child: AspectRatio(
-              aspectRatio: 1.16,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  Image.asset(
-                    'assets/1-1.png',
-                    fit: BoxFit.cover,
-                    alignment: const Alignment(0, -0.1),
-                  ),
-                  const Positioned(
-                    left: 22,
-                    bottom: 22,
-                    right: 12,
-                    child: Material(
-                      color: background,
-                      borderRadius: radius,
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(
-                          vertical: 10,
-                          horizontal: 16,
-                        ),
-                        child: Text(
-                          'Море огней',
-                          style: TextStyle(
-                            fontSize: 26,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-          final details = Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'В полночь море исчезло. Только смотритель маяка услышал, как кто-то зовёт его из темноты.',
-                style: TextStyle(
-                  height: 1.55,
-                  fontSize: 16,
-                  color: Color(0xffc7cfdf),
-                ),
-              ),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                style: FilledButton.styleFrom(minimumSize: const Size(0, 54)),
-                onPressed: () => read(max(0, current)),
-                icon: const Icon(Icons.menu_book_rounded),
-                label: Text(
-                  current < 0
-                      ? 'Читать'
-                      : 'Продолжить · глава ${chapters[current].id}',
-                ),
-              ),
-              if (history.failed)
-                const Text('Не удалось сохранить позицию на устройстве'),
-              const SizedBox(height: 28),
-              const Text(
-                'Главы',
-                style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 12),
-              for (final (i, c) in chapters.indexed)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Material(
-                    color: panel,
-                    borderRadius: BorderRadius.circular(16),
-                    child: ListTile(
-                      onTap: () => read(i),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 5,
-                      ),
-                      leading: ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: Image.asset(
-                          'assets/${c.pages[1]}',
-                          width: 44,
-                          height: 54,
-                          fit: BoxFit.cover,
-                        ),
-                      ),
-                      title: Text('${c.id}. ${c.name}'),
-                      subtitle: Text(
-                        history.positions.containsKey(c.id)
-                            ? 'Кадр ${history.positions[c.id]!.floor() + 1} из ${c.pages.length}'
-                            : '${c.pages.length} кадров',
-                        style: const TextStyle(color: accent),
-                      ),
-                      trailing: const Icon(Icons.chevron_right),
-                    ),
-                  ),
-                ),
-            ],
-          );
-          return SingleChildScrollView(
-            child: Center(
-              child: Container(
-                constraints: const BoxConstraints(maxWidth: 980),
-                padding: const EdgeInsets.fromLTRB(20, 22, 20, 30),
-                child: Column(
-                  children: [
-                    Row(
-                      children: [
-                        if (Navigator.canPop(context)) const BackButton(),
-                        const Icon(Icons.auto_stories_rounded, color: accent),
-                        SizedBox(width: 10),
-                        Text(
-                          'DreamLib',
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 21,
-                          ),
-                        ),
-                        Spacer(),
-                        Icon(Icons.offline_pin_outlined, color: accent),
-                      ],
-                    ),
-                    const SizedBox(height: 24),
-                    LayoutBuilder(
-                      builder: (_, box) => box.maxWidth >= 700
-                          ? Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(child: cover),
-                                const SizedBox(width: 32),
-                                Expanded(child: details),
-                              ],
-                            )
-                          : Column(
-                              children: [
-                                cover,
-                                const SizedBox(height: 20),
-                                details,
-                              ],
-                            ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    ),
+    home: Books(shelf, history),
   );
 }

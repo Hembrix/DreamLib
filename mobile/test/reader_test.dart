@@ -4,35 +4,14 @@ import 'package:dreamlib/library.dart';
 import 'package:dreamlib/main.dart';
 import 'package:dreamlib/shelf.dart';
 import 'package:sembast/sembast_memory.dart' as memory;
-import 'package:flutter/services.dart';
+import 'package:dreamlib/reader.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'reader_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  test('Demo catalog has two chapters with six local images each', () async {
-    final chapters = chaptersFromHtml(
-      File('assets/index.html').readAsStringSync(),
-    );
-    expect(chapters.map((c) => c.id), ['1', '2']);
-    for (final c in chapters) {
-      expect(c.pages.length, 6);
-      for (final page in c.pages) {
-        expect(
-          (await rootBundle.load('assets/$page')).lengthInBytes,
-          greaterThan(1000),
-        );
-      }
-    }
-  });
-  test('Rejects an empty or malformed source', () {
-    for (final html in [
-      '',
-      '<section data-id="1"><h2>Name</h2><img src="../private"></section>',
-    ]) {
-      expect(() => chaptersFromHtml(html), throwsFormatException);
-    }
-  });
   test('Writes in order and recovers after failure', () async {
     final saved = <double>[];
     final history = History((id, p) async {
@@ -51,14 +30,37 @@ void main() {
   testWidgets('Reader restores the same panel after resize and reopening', (
     tester,
   ) async {
-    final chapters = chaptersFromHtml(
-      File('assets/index.html').readAsStringSync(),
-    );
     final history = History((_, _) async {});
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 844);
     addTearDown(tester.view.reset);
-    await tester.pumpWidget(DreamLib(chapters, history));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () async {
+                final next = await Navigator.push<bool>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => testReader(history, more: true),
+                  ),
+                );
+                if (next == true && context.mounted) {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => testReader(history, id: '2'),
+                    ),
+                  );
+                }
+              },
+              child: const Text('Читать'),
+            ),
+          ),
+        ),
+      ),
+    );
     await tester.tap(find.text('Читать'));
     await tester.pumpAndSettle();
     ScrollPosition scroll() => tester
@@ -78,7 +80,7 @@ void main() {
     expect(scroll().pixels, closeTo(2040, 1));
     await tester.pageBack();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Продолжить · глава 1'));
+    await tester.tap(find.text('Читать'));
     await tester.pumpAndSettle();
     expect(scroll().pixels, closeTo(2040, 1));
     scroll().jumpTo(scroll().maxScrollExtent);
@@ -95,14 +97,12 @@ void main() {
     await tester.tap(find.text('Следующая глава'));
     await tester.pumpAndSettle();
     expect(history.last, '2');
-    expect(find.text('2. Ответ'), findsOneWidget);
+    expect(find.byType(Reader), findsOneWidget);
+    expect(find.text('Глава 2'), findsOneWidget);
   });
   testWidgets('Resume directly from library and jump to a valid page', (
     tester,
   ) async {
-    final chapters = chaptersFromHtml(
-      File('assets/index.html').readAsStringSync(),
-    );
     final history = History((_, _) async {})
       ..last = '1'
       ..positions['1'] = 1.5;
@@ -110,7 +110,10 @@ void main() {
       () => memory.databaseFactoryMemory.openDatabase('reader'),
     );
     addTearDown(db!.close);
-    await tester.pumpWidget(DreamLib(chapters, history, shelf: Shelf(db)));
+    final bytes = File('../demo/1.cbz').readAsBytesSync();
+    final shelf = Shelf(db)
+      ..items = [Item('1', 'Моя книга', bytes: bytes, count: 6)];
+    await tester.pumpWidget(DreamLib(history, shelf: shelf));
     await tester.tap(find.text('Продолжить чтение'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('2 / 6'));

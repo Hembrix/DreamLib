@@ -98,18 +98,35 @@ class TitleSource {
   }
 
   Future<TitleInfo> fetch() async => parse(utf8.decode(await _download(page)));
-  Future<Uint8List?> cover(Uri? uri) async {
-    if (uri == null ||
-        uri.scheme != 'https' ||
+  bool allowsCover(Uri uri) {
+    if (uri.scheme != 'https' ||
         uri.port != 443 ||
-        uri.userInfo.isNotEmpty) {
-      return null;
+        uri.userInfo.isNotEmpty ||
+        uri.hasFragment) {
+      return false;
     }
-    final allowed = remanga
+    try {
+      if (uri.pathSegments.any(
+        (s) =>
+            s.isEmpty ||
+            s == '..' ||
+            s == '.' ||
+            s.contains('/') ||
+            s.contains('\\'),
+      )) {
+        return false;
+      }
+    } on FormatException {
+      return false;
+    }
+    return remanga
         ? uri.host == 'remanga.org' && uri.path.startsWith('/media/titles/')
         : uri.host == 'cover.cdnlibs.org' &&
               uri.path.startsWith('/uploads/cover/');
-    if (!allowed) return null;
+  }
+
+  Future<Uint8List?> cover(Uri? uri) async {
+    if (uri == null || !allowsCover(uri)) return null;
     try {
       return await thumbnail(await _download(uri));
     } catch (_) {

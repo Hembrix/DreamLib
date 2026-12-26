@@ -13,21 +13,15 @@ import 'reader_device.dart';
 import 'style.dart';
 
 class Reader extends StatefulWidget {
-  final List<Chapter> chapters;
-  final int index;
+  final String id, title;
   final History history;
   final List<ArchiveFile>? files;
   final Transfer? transfer;
   final String? onlineBook;
   final bool more;
-  const Reader(this.chapters, this.index, this.history, {super.key})
-    : files = null,
-      transfer = null,
-      onlineBook = null,
-      more = false;
-  Reader.online(
-    String id,
-    String title,
+  const Reader.online(
+    this.id,
+    this.title,
     String book,
     Transfer data,
     this.history, {
@@ -35,21 +29,17 @@ class Reader extends StatefulWidget {
     super.key,
   }) : files = null,
        transfer = data,
-       onlineBook = book,
-       index = 0,
-       chapters = [Chapter(id, title, List.filled(data.pages.length, ''))];
-  Reader.archive(
-    String id,
-    String title,
+       onlineBook = book;
+  const Reader.archive(
+    this.id,
+    this.title,
     List<ArchiveFile> pages,
     this.history, {
     super.key,
   }) : files = pages,
        transfer = null,
        onlineBook = null,
-       more = false,
-       index = 0,
-       chapters = [Chapter(id, title, pages.map((f) => f.name).toList())];
+       more = false;
   @override
   State<Reader> createState() => _ReaderState();
 }
@@ -87,32 +77,29 @@ class StripLayout {
 }
 
 class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
-  Chapter get chapter => widget.chapters[widget.index];
-  int get count => chapter.pages.length;
-  String get book =>
-      widget.onlineBook ?? (widget.files == null ? 'demo' : chapter.id);
-  bool get hasNext => widget.more || widget.index + 1 < widget.chapters.length;
+  int get count => widget.transfer?.pages.length ?? widget.files!.length;
+  String get book => widget.onlineBook ?? widget.id;
+  bool get hasNext => widget.more;
   late ReadingOptions o = ReadingOptions.load(
     widget.history.settings,
     book,
     widget.files == null,
   );
-  late double position = (widget.history.positions[chapter.id] ?? 0).clamp(
+  late double position = (widget.history.positions[widget.id] ?? 0).clamp(
     0.0,
     count - 0.001,
   );
   int get page => position.floor();
   late final ratios =
       widget.transfer?.pages.map((p) => p.height / p.width).toList() ??
-      widget.files?.map((f) {
+      widget.files!.map((f) {
         final size = img.ImageSizeGetter.getSizeResult(
           img.MemoryInput(f.content),
         ).size;
         return size.needRotate
             ? size.width / size.height
             : size.height / size.width;
-      }).toList() ??
-      List.filled(count, 4 / 3);
+      }).toList();
   StripLayout? layout;
   ScrollController? scroll;
   PageController? pager;
@@ -161,7 +148,7 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
 
   void save() {
     timer?.cancel();
-    widget.history.save(chapter.id, position);
+    widget.history.save(widget.id, position);
   }
 
   void updatePosition(double next) {
@@ -205,14 +192,6 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
     save();
     if (widget.transfer != null) {
       Navigator.pop(context, widget.more);
-    } else if (hasNext) {
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(
-          builder: (_) =>
-              Reader(widget.chapters, widget.index + 1, widget.history),
-        ),
-      );
     } else {
       Navigator.pop(context);
     }
@@ -395,14 +374,8 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
     final files = widget.files;
     final image = widget.transfer != null
         ? OnlinePicture(widget.transfer!, i, key: ValueKey(i))
-        : files == null
-        ? Image.asset(
-            'assets/${chapter.pages[i]}',
-            fit: BoxFit.contain,
-            semanticLabel: 'Кадр ${i + 1}',
-          )
         : Image.memory(
-            files[i].content,
+            files![i].content,
             fit: BoxFit.contain,
             semanticLabel: 'Страница ${i + 1}',
             errorBuilder: (_, _, _) =>
@@ -564,9 +537,7 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
                   child: AppBar(
                     primary: false,
                     title: Text(
-                      widget.files == null && widget.transfer == null
-                          ? '${chapter.id}. ${chapter.name}'
-                          : chapter.name,
+                      widget.title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),

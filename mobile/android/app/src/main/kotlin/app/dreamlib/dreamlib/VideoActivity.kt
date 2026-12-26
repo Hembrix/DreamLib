@@ -104,7 +104,7 @@ class VideoActivity : Activity(), Player.Listener {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         immersive()
         val http = DefaultHttpDataSource.Factory()
-            .setUserAgent("DreamLib/0.7.0 (Android)")
+            .setUserAgent("DreamLib/0.8.0 (Android)")
             .setDefaultRequestProperties(mapOf("Referer" to show.origin.referrer))
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(25000)

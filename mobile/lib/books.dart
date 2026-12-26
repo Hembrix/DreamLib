@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'catalog_screen.dart';
+import 'catalog_session.dart';
+import 'manga_catalog.dart';
 import 'anime_library.dart';
 import 'anime_screen.dart';
 import 'anilibria.dart';
-import 'feeds.dart';
 import 'updates.dart';
 import 'android_updates.dart';
 import 'app_updates.dart';
@@ -32,9 +34,13 @@ const statuses = ['В планах', 'Читаю', 'Прочитано'];
 class Books extends StatefulWidget {
   final Shelf shelf;
   final History history;
-  final Widget demo;
-  final List<Chapter> chapters;
-  const Books(this.shelf, this.history, this.demo, this.chapters, {super.key});
+  final MangaApi mangaApi;
+  const Books(
+    this.shelf,
+    this.history, {
+    this.mangaApi = const MangaApi(),
+    super.key,
+  });
   @override
   State<Books> createState() => _BooksState();
 }
@@ -46,9 +52,14 @@ class _BooksState extends State<Books> {
   Shelf get shelf => widget.shelf;
   AnimeLibrary get anime => shelf.anime;
   AnimeLink? animeStart;
+  late final catalog = CatalogSession(
+    api: widget.mangaApi,
+    site: widget.history.settings?.getString('catalog.site') == 'mangalib'
+        ? MangaSite.mangalib
+        : MangaSite.remanga,
+  );
   late final AppLifecycleListener life;
   late final Timer timer;
-  final failed = <String>{};
   bool checking = false;
   bool active = true;
   late bool grid = widget.history.settings?.getBool('library.grid') ?? true;
@@ -75,7 +86,7 @@ class _BooksState extends State<Books> {
   }
 
   Future<void> resume() async {
-    if (shelf.subscriptions != null) await shelf.reload();
+    if (shelf.watch != null) await shelf.reloadWatched();
     if (anime.watch != null) await anime.reload();
     if (mounted) await check();
   }
@@ -90,20 +101,9 @@ class _BooksState extends State<Books> {
   }
 
   Future<void> check({bool manual = false}) async {
-    if (!manual && shelf.subscriptions != null) unawaited(appUpdates.check());
+    if (!manual && shelf.android) unawaited(appUpdates.check());
     if (checking) return;
-    final due = shelf.items
-        .where(
-          (i) =>
-              i.feed != null &&
-              (manual ||
-                  DateTime.now().difference(i.feed!.checked) >=
-                      const Duration(hours: 6)),
-        )
-        .toList();
-    if (due.isEmpty && shelf.watched.isEmpty && anime.subscriptions.isEmpty) {
-      return;
-    }
+    if (shelf.watched.isEmpty && anime.subscriptions.isEmpty) return;
     setState(() => checking = true);
     try {
       if (anime.subscriptions.isNotEmpty) {
@@ -119,17 +119,6 @@ class _BooksState extends State<Books> {
           await shelf.reloadWatched();
         } catch (_) {
           if (manual) message('Не удалось проверить подписки');
-        }
-      }
-      for (final item in due) {
-        if (!mounted) break;
-        try {
-          final source = Webtoon.match(item.link!);
-          if (source == null) throw const FormatException();
-          await shelf.refresh(source);
-          failed.remove(item.id);
-        } catch (_) {
-          failed.add(item.id);
         }
       }
     } finally {
@@ -229,10 +218,10 @@ class _BooksState extends State<Books> {
     );
   }
 
-  Future<void> addLink([String initial = ""]) async {
-    final data = await showDialog<(String, Uri, bool)>(
+  Future<void> addLink() async {
+    final data = await showDialog<(String, Uri)>(
       context: context,
-      builder: (_) => LinkDialog(initial),
+      builder: (_) => const LinkDialog(''),
     );
     if (data == null || !mounted) return;
     setState(() => fetching = true);
@@ -267,7 +256,7 @@ class _BooksState extends State<Books> {
       return;
     }
     final title = TitleSource.match(data.$2);
-    if (title != null && data.$3) {
+    if (title != null) {
       TitleInfo? info;
       try {
         info = await title.fetch();
@@ -291,18 +280,7 @@ class _BooksState extends State<Books> {
       await read(item);
       return;
     }
-    final source = Webtoon.match(data.$2);
-    if (source != null && data.$3) {
-      try {
-        result(await shelf.subscribe(source, data.$1));
-      } catch (_) {
-        message(
-          'Не удалось получить RSS. Попробуйте позже или сохраните ссылку без подписки.',
-        );
-      }
-    } else {
-      result(await shelf.add(data.$1, link: data.$2));
-    }
+    result(await shelf.add(data.$1, link: data.$2));
   }
 
   Future<void> external(Uri url) async {
@@ -318,13 +296,6 @@ class _BooksState extends State<Books> {
         MaterialPageRoute(
           builder: (_) => TitlePage(shelf, item.id, widget.history),
         ),
-      );
-      return;
-    }
-    if (item.feed != null) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => SeriesPage(shelf, item.id)),
       );
       return;
     }
@@ -393,6 +364,7 @@ class _BooksState extends State<Books> {
     notificationOpen.removeListener(showUpdates);
     life.dispose();
     timer.cancel();
+    catalog.dispose();
     search.dispose();
     super.dispose();
   }
@@ -425,7 +397,7 @@ class _BooksState extends State<Books> {
                   leading: const Icon(Icons.link_rounded, color: accent),
                   title: const Text('По ссылке'),
                   subtitle: const Text(
-                    'ReManga, MangaLib, WEBTOON, AniLibria, Dream Cast',
+                    'ReManga, MangaLib, AniLibria, Dream Cast',
                   ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.pop(ctx, 1),
@@ -451,7 +423,6 @@ class _BooksState extends State<Books> {
   Widget resumeCard() {
     final id = widget.history.last;
     if (id == null) return const SizedBox.shrink();
-    final index = widget.chapters.indexWhere((c) => c.id == id);
     final online = id.startsWith('online/');
     final item = shelf.items
         .where(
@@ -462,18 +433,14 @@ class _BooksState extends State<Books> {
                   : i.id == id && i.bytes != null),
         )
         .firstOrNull;
-    if (index < 0 && item == null) return const SizedBox.shrink();
+    if (item == null) return const SizedBox.shrink();
     final meta = widget.history.settings?.getStringList('reader.lastOnline');
     final known =
         online && meta != null && meta.length == 3 && meta.first == id;
     final total = online
         ? (known ? int.tryParse(meta.last) : null)
-        : item?.count ?? widget.chapters[index].pages.length;
-    final chapter = known
-        ? 'Глава ${meta[1]} · '
-        : item == null
-        ? 'Глава $id · '
-        : '';
+        : item.count;
+    final chapter = known ? 'Глава ${meta[1]} · ' : '';
     final current = (widget.history.positions[id] ?? 0).floor() + 1;
     return Padding(
       padding: const EdgeInsets.only(bottom: 20),
@@ -483,15 +450,7 @@ class _BooksState extends State<Books> {
         borderRadius: BorderRadius.circular(22),
         child: InkWell(
           onTap: () {
-            if (item == null) {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) =>
-                      Reader(widget.chapters, index, widget.history),
-                ),
-              );
-            } else if (online) {
+            if (online) {
               Navigator.push(
                 context,
                 MaterialPageRoute(
@@ -507,19 +466,7 @@ class _BooksState extends State<Books> {
             padding: const EdgeInsets.all(12),
             child: Row(
               children: [
-                SizedBox(
-                  width: 68,
-                  height: 95,
-                  child: item == null
-                      ? ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Image.asset(
-                            'assets/1-1.png',
-                            fit: BoxFit.cover,
-                          ),
-                        )
-                      : BookCover(item),
-                ),
+                SizedBox(width: 68, height: 95, child: BookCover(item)),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Column(
@@ -535,7 +482,7 @@ class _BooksState extends State<Books> {
                       ),
                       const SizedBox(height: 5),
                       Text(
-                        item?.title ?? 'Море огней',
+                        item.title,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -605,11 +552,8 @@ class _BooksState extends State<Books> {
       enabled: !MediaQuery.disableAnimationsOf(context),
       child: Hero(tag: 'cover/${item.id}', child: BookCover(item)),
     );
-    final site =
-        item.source?.site ??
-        (item.feed != null ? 'WEBTOON' : item.link?.host ?? 'CBZ');
-    final fresh =
-        item.feed?.fresh ?? shelf.watchedBook(item.id)?.fresh.length ?? 0;
+    final site = item.source?.site ?? item.link?.host ?? 'CBZ';
+    final fresh = shelf.watchedBook(item.id)?.fresh.length ?? 0;
     final position = widget.history.positions[item.id];
     final status = '${item.status}${fresh > 0 ? " · +$fresh" : ""}';
     final content = grid
@@ -854,185 +798,6 @@ class _BooksState extends State<Books> {
     ),
   );
 
-  Widget demoTile() => Material(
-    color: panel,
-    borderRadius: radius,
-    clipBehavior: Clip.antiAlias,
-    child: InkWell(
-      onTap: () => Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => widget.demo),
-      ),
-      child: Row(
-        children: [
-          Image.asset(
-            'assets/1-1.png',
-            width: 94,
-            height: 126,
-            fit: BoxFit.cover,
-          ),
-          const SizedBox(width: 16),
-          const Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'В приложении',
-                  style: TextStyle(
-                    color: accent,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                SizedBox(height: 6),
-                Text(
-                  'Море огней',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  '2 главы · офлайн',
-                  style: TextStyle(color: muted, fontSize: 13),
-                ),
-              ],
-            ),
-          ),
-          const Icon(Icons.arrow_forward_rounded, color: muted),
-          const SizedBox(width: 15),
-        ],
-      ),
-    ),
-  );
-
-  Widget catalog() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Material(
-        color: const Color(0xff262136),
-        borderRadius: radius,
-        child: Padding(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Добавить по ссылке',
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                'Вставьте адрес произведения или главы, чтобы сохранить его в библиотеке.',
-                style: TextStyle(color: Color(0xffc4bed5), height: 1.45),
-              ),
-              const SizedBox(height: 18),
-              FilledButton.icon(
-                onPressed: busy ? null : () => guard(addLink),
-                icon: const Icon(Icons.add_link_rounded),
-                label: const Text('Вставить ссылку'),
-              ),
-            ],
-          ),
-        ),
-      ),
-      const SizedBox(height: 24),
-      const Text(
-        'Источники',
-        style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-      ),
-      const SizedBox(height: 12),
-      for (final e in sources.entries.indexed)
-        Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Reveal(
-            order: e.$1,
-            child: Material(
-              color: panel,
-              borderRadius: radius,
-              clipBehavior: Clip.antiAlias,
-              child: ListTile(
-                contentPadding: const EdgeInsets.fromLTRB(14, 7, 10, 7),
-                leading: CircleAvatar(
-                  backgroundColor: const [
-                    Color(0xffa4c6ff),
-                    Color(0xffffbf89),
-                    Color(0xff80e7b6),
-                  ][e.$1],
-                  child: Text(
-                    e.$2.key.substring(0, 1),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w900,
-                      color: ink,
-                    ),
-                  ),
-                ),
-                title: Text(
-                  e.$2.key,
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: Text(
-                  e.$2.value,
-                  style: const TextStyle(color: muted, fontSize: 12),
-                ),
-                trailing: TextButton(
-                  onPressed: busy
-                      ? null
-                      : () => guard(
-                          () => addLink(
-                            e.$1 == 0
-                                ? 'https://remanga.org/manga/%3C17.06.2026%3Egenius-mushroom-trainer/main'
-                                : e.$1 == 1
-                                ? 'https://mangalib.me/ru/manga/2706--oemojisangjuui'
-                                : exampleSeries,
-                          ),
-                        ),
-                  child: const Text('Пример'),
-                ),
-                onTap: () => guard(() => external(Uri.https(e.$2.value, '/'))),
-              ),
-            ),
-          ),
-        ),
-      for (final provider in AnimeSource.values)
-        Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Material(
-            borderRadius: radius,
-            color: panel,
-            clipBehavior: Clip.antiAlias,
-            child: ListTile(
-              contentPadding: const EdgeInsets.fromLTRB(14, 7, 10, 7),
-              leading: const CircleAvatar(
-                backgroundColor: accent,
-                child: Icon(Icons.live_tv_rounded, color: ink),
-              ),
-              title: Text(
-                provider.label,
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-              subtitle: Text(
-                provider == AnimeSource.dreamCast
-                    ? 'Аниме · каталог и расписание'
-                    : 'Аниме · встроенный плеер',
-                style: const TextStyle(fontSize: 12, color: muted),
-              ),
-              trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: () {
-                anime.source = provider;
-                changeTab(
-                  2,
-                  initial: provider == AnimeSource.dreamCast
-                      ? AnimeLink.match(Uri.https(dreamCastHost, '/'))
-                      : null,
-                );
-              },
-            ),
-          ),
-        ),
-      const SizedBox(height: 6),
-      demoTile(),
-    ],
-  );
-
   Widget header() => Padding(
     padding: const EdgeInsets.only(bottom: 20),
     child: Row(
@@ -1081,8 +846,6 @@ class _BooksState extends State<Books> {
   );
 
   Widget library(List<Item> items) {
-    final demo =
-        filter == 'Все' && 'море огней'.contains(query.trim().toLowerCase());
     if (order == 'По названию') {
       items.sort(
         (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
@@ -1163,12 +926,17 @@ class _BooksState extends State<Books> {
                         ),
                         const SizedBox(height: 6),
                         const Text(
-                          'Добавьте произведение по ссылке или откройте архив на устройстве.',
+                          'Выберите мангу в каталоге, вставьте ссылку или откройте архив с устройства.',
                           textAlign: TextAlign.center,
                           style: TextStyle(height: 1.5, color: muted),
                         ),
                         const SizedBox(height: 20),
                         FilledButton.icon(
+                          onPressed: busy ? null : () => changeTab(1),
+                          icon: const Icon(Icons.explore_outlined),
+                          label: const Text('Открыть каталог'),
+                        ),
+                        TextButton.icon(
                           onPressed: busy ? null : () => guard(addLink),
                           icon: const Icon(Icons.link_rounded),
                           label: const Text('Добавить ссылку'),
@@ -1215,13 +983,6 @@ class _BooksState extends State<Books> {
               child: bookTile(items[i], i),
             ),
           ),
-        if (demo)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.only(top: 22),
-              child: demoTile(),
-            ),
-          ),
         const SliverToBoxAdapter(child: SizedBox(height: 26)),
       ],
     );
@@ -1258,14 +1019,13 @@ class _BooksState extends State<Books> {
         listenable: Listenable.merge([
           shelf,
           anime,
-          if (shelf.subscriptions != null) appUpdates,
+          if (shelf.android) appUpdates,
         ]),
         builder: (_, _) {
           final count =
-              (shelf.subscriptions != null && appUpdates.available ? 1 : 0) +
+              (shelf.android && appUpdates.available ? 1 : 0) +
               anime.fresh +
-              shelf.watched.fold<int>(0, (n, w) => n + w.fresh.length) +
-              shelf.items.fold<int>(0, (n, b) => n + (b.feed?.fresh ?? 0));
+              shelf.watched.fold<int>(0, (n, w) => n + w.fresh.length);
           return Badge.count(
             count: count,
             isLabelVisible: count > 0,
@@ -1410,6 +1170,19 @@ class _BooksState extends State<Books> {
                           key: ValueKey(tab),
                           child: tab == 0
                               ? library(items)
+                              : tab == 1
+                              ? CatalogScreen(
+                                  catalog,
+                                  shelf,
+                                  widget.history,
+                                  paste: busy ? null : () => guard(addLink),
+                                  openSite: busy
+                                      ? null
+                                      : () => guard(
+                                          () => external(catalog.site.page),
+                                        ),
+                                  adding: fetching,
+                                )
                               : tab == 2
                               ? AnimeScreen(
                                   anime,
@@ -1425,17 +1198,14 @@ class _BooksState extends State<Books> {
                                       const LinearProgressIndicator(),
                                     if (tab == 4)
                                       DownloadsView(shelf, widget.history)
-                                    else if (tab == 3)
+                                    else
                                       Updates(
                                         shelf,
                                         widget.history,
                                         checking
                                             ? null
                                             : () => check(manual: true),
-                                        failed,
-                                      )
-                                    else
-                                      catalog(),
+                                      ),
                                   ],
                                 ),
                         );
@@ -1462,11 +1232,8 @@ class LinkDialog extends StatefulWidget {
 class _LinkDialogState extends State<LinkDialog> {
   late String url = widget.initial;
   String name = '';
-  bool subscribe = true;
   TitleSource? get title =>
       TitleSource.match(Uri.tryParse(url.trim()) ?? Uri());
-  bool get available =>
-      Webtoon.match(Uri.tryParse(url.trim()) ?? Uri()) != null;
   AnimeLink? get animeLink => AnimeLink.match(Uri.tryParse(url.trim()));
   bool get anime => animeLink != null;
   String? error;
@@ -1506,16 +1273,6 @@ class _LinkDialogState extends State<LinkDialog> {
                         : 'Откроем каталог Dream Cast с поиском по названию.')
                   : '${animeLink!.source.label} · Добавим в «Мои аниме» обложку, описание и опубликованные серии.',
             )
-          else if (available)
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Следить за выпусками'),
-              subtitle: const Text(
-                'Загружать названия и ссылки из RSS WEBTOON',
-              ),
-              value: subscribe,
-              onChanged: (v) => setState(() => subscribe = v),
-            )
           else if (title != null)
             Text(
               '${title!.site} · Загрузим обложку и описание. ${title!.chapter == null ? "" : "Сохраним главу в карточке. "}Доступные главы можно читать в DreamLib.',
@@ -1533,11 +1290,7 @@ class _LinkDialogState extends State<LinkDialog> {
       FilledButton(
         onPressed: () {
           try {
-            Navigator.pop(context, (
-              name,
-              parseLink(url),
-              title != null || available && subscribe,
-            ));
+            Navigator.pop(context, (name, parseLink(url)));
           } on FormatException catch (e) {
             setState(() => error = e.message);
           }
@@ -1547,8 +1300,6 @@ class _LinkDialogState extends State<LinkDialog> {
               ? 'Открыть'
               : title != null || anime
               ? 'Добавить'
-              : available && subscribe
-              ? 'Подписаться'
               : 'Сохранить',
         ),
       ),

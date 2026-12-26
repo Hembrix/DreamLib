@@ -8,6 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'reader_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test('Layout preserves offsets with mixed image heights and gaps', () {
@@ -50,10 +52,7 @@ void main() {
       t.view.physicalSize = const Size(390, 844);
       addTearDown(t.view.reset);
       final history = History((_, _) async {})..positions['1'] = 2.25;
-      final chapters = chaptersFromHtml(
-        File('assets/index.html').readAsStringSync(),
-      );
-      await t.pumpWidget(MaterialApp(home: Reader(chapters, 0, history)));
+      await t.pumpWidget(MaterialApp(home: testReader(history)));
       await t.pumpAndSettle();
       Future<void> mode(String label) async {
         await t.tap(find.byTooltip('Настройки чтения'));

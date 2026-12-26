@@ -1,7 +1,4 @@
-import 'dart:io';
-
 import 'package:dreamlib/library.dart';
-import 'package:dreamlib/reader.dart';
 import 'package:dreamlib/reader_device.dart';
 import 'package:dreamlib/reading_options.dart';
 import 'package:flutter/services.dart';
@@ -9,14 +6,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'reader_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('app.dreamlib/reader');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-  final chapters = chaptersFromHtml(
-    File('assets/index.html').readAsStringSync(),
-  );
   final configs = <Map>[];
   Future<void> key(int step) async {
     await messenger.handlePlatformMessage(
@@ -65,7 +61,7 @@ void main() {
   testWidgets('Enable both switches from defaults and reset them', (t) async {
     final prefs = await SharedPreferences.getInstance();
     final history = History((_, _) async {})..settings = prefs;
-    await t.pumpWidget(MaterialApp(home: Reader(chapters, 0, history)));
+    await t.pumpWidget(MaterialApp(home: testReader(history)));
     await t.pumpAndSettle();
     expect(configs, isEmpty);
     Future<void> tapSetting(String label) async {
@@ -107,7 +103,7 @@ void main() {
     final opts = ReadingOptions(false)
       ..volumeKeys = true
       ..keepAwake = true;
-    await opts.persist(prefs, 'demo');
+    await opts.persist(prefs, 'test-book');
     final history = History((_, _) async {})..settings = prefs;
     await t.pumpWidget(
       MaterialApp(
@@ -116,7 +112,7 @@ void main() {
             body: TextButton(
               onPressed: () => Navigator.push(
                 context,
-                MaterialPageRoute(builder: (_) => Reader(chapters, 0, history)),
+                MaterialPageRoute(builder: (_) => testReader(history)),
               ),
               child: const Text('Open'),
             ),

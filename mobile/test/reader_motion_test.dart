@@ -7,6 +7,8 @@ import 'package:dreamlib/style.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'reader_fixture.dart';
+
 void main() {
   for (final reduced in [false, true]) {
     testWidgets(
@@ -16,15 +18,12 @@ void main() {
         t.view.physicalSize = const Size(320, 680);
         addTearDown(t.view.reset);
         final history = History((_, _) async {})..positions['1'] = 1.25;
-        final chapters = chaptersFromHtml(
-          File('assets/index.html').readAsStringSync(),
-        );
         await t.pumpWidget(
           MaterialApp(
             theme: dreamTheme(),
             home: MediaQuery(
               data: MediaQueryData(disableAnimations: reduced),
-              child: Reader(chapters, 0, history),
+              child: testReader(history),
             ),
           ),
         );

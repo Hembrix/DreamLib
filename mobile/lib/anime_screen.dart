@@ -8,9 +8,6 @@ import 'anilibria.dart';
 import 'dream_cast.dart';
 import 'style.dart';
 
-const _example =
-    'https://aniliberty.top/anime/releases/sakurasou-no-pet-na-kanojo';
-
 void _message(BuildContext context, String message) {
   ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
@@ -654,11 +651,6 @@ class _AnimeScreenState extends State<AnimeScreen> {
                               size: 16,
                             ),
                             label: const Text('Расписание'),
-                          ),
-                        if (!browsing && items.isEmpty && !dream)
-                          TextButton(
-                            onPressed: busy ? null : () => browse(_example),
-                            child: const Text('Пример'),
                           ),
                       ],
                     ),

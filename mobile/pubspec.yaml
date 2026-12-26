@@ -1,7 +1,7 @@
 name: dreamlib
 description: "DreamLib — личная библиотека манги и аниме для Android."
 publish_to: 'none'
-version: 0.7.0+5007
+version: 0.8.0+5008
 
 environment:
   sdk: ^3.14.3
@@ -25,7 +25,6 @@ dependencies:
   sqflite: ^2.4.8
   url_launcher: ^6.3.3
   workmanager: ^0.10.10
-  xml: ^7.2.0
 
 dev_dependencies:
   flutter_test:
@@ -35,5 +34,3 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-  assets:
-    - assets/

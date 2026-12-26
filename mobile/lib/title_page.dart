@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -5,6 +7,7 @@ import 'shelf.dart';
 import 'title_source.dart';
 import 'chapter_list.dart';
 import 'library.dart';
+import 'manga_catalog.dart';
 import 'style.dart';
 
 const _white = Color(0xfff5f4fb);
@@ -25,9 +28,7 @@ class BookCover extends StatelessWidget {
       color: const Color(0xff282533),
       child: Center(
         child: Icon(
-          item.feed != null
-              ? Icons.rss_feed
-              : item.link == null
+          item.link == null
               ? Icons.auto_stories_outlined
               : Icons.bookmark_outline,
           size: 42,
@@ -54,13 +55,109 @@ class TitlePage extends StatefulWidget {
   final Shelf shelf;
   final String id;
   final History history;
-  const TitlePage(this.shelf, this.id, this.history, {super.key});
+  final CatalogTitle? preview;
+  final Future<Uint8List?>? previewCover;
+  final MangaApi api;
+  const TitlePage(
+    this.shelf,
+    this.id,
+    this.history, {
+    super.key,
+    this.preview,
+    this.previewCover,
+    this.api = const MangaApi(),
+  });
   @override
   State<TitlePage> createState() => _TitlePageState();
 }
 
 class _TitlePageState extends State<TitlePage> {
   bool busy = false, expanded = false;
+  bool saving = false, previewError = false;
+  Item? draft;
+  Future<void>? pending;
+
+  @override
+  void initState() {
+    super.initState();
+    final title = widget.preview;
+    if (title != null) {
+      draft = Item(
+        title.key,
+        title.title,
+        link: title.source.page,
+        info: TitleInfo(
+          title.title,
+          '',
+          title.genres,
+          const [],
+          null,
+          title.cover,
+        ),
+      );
+      pending = loadPreview(title);
+    }
+  }
+
+  Future<void> loadPreview(CatalogTitle title) async {
+    busy = true;
+    previewError = false;
+    final cover = widget.previewCover;
+    if (cover != null) {
+      cover.then((bytes) {
+        if (!mounted || bytes == null || draft == null) return;
+        final item = draft!;
+        setState(
+          () => draft = Item(
+            item.id,
+            item.title,
+            link: item.link,
+            info: item.info,
+            cover: bytes,
+          ),
+        );
+      });
+    }
+    try {
+      final info = await widget.api.details(title);
+      if (!mounted) return;
+      draft = Item(
+        title.key,
+        info.name,
+        link: title.source.page,
+        info: info,
+        cover: draft?.cover,
+      );
+    } catch (_) {
+      previewError = true;
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<Item?> savePreview() async {
+    if (saving || draft == null) return null;
+    setState(() => saving = true);
+    try {
+      await pending;
+      if (!mounted) return null;
+      final item = draft!;
+      final bytes = item.cover ?? await widget.previewCover;
+      if (!mounted) return null;
+      final saved = await widget.shelf.saveTitle(
+        item.source!,
+        info: item.info,
+        cover: bytes,
+      );
+      if (mounted && saved != null) setState(() => draft = null);
+      return saved;
+    } catch (_) {
+      message('Не удалось добавить книгу. Попробуйте ещё раз.');
+      return null;
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
 
   void message(String text) {
     if (mounted) {
@@ -69,6 +166,12 @@ class _TitlePageState extends State<TitlePage> {
   }
 
   Future<void> refresh(TitleSource source) async {
+    if (draft != null) {
+      setState(() {
+        pending = loadPreview(widget.preview!);
+      });
+      return pending!;
+    }
     setState(() => busy = true);
     try {
       final info = await source.fetch();
@@ -145,12 +248,14 @@ class _TitlePageState extends State<TitlePage> {
     }
   }
 
-  void read(Item item, [Uri? uri]) {
+  Future<void> read(Item item, [Uri? uri]) async {
+    final book = draft == null ? item : await savePreview();
+    if (book == null || !mounted) return;
     Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) =>
-            ChapterList(item, widget.shelf, widget.history, requested: uri),
+            ChapterList(book, widget.shelf, widget.history, requested: uri),
       ),
     );
   }
@@ -177,36 +282,62 @@ class _TitlePageState extends State<TitlePage> {
             style: const TextStyle(color: muted, fontSize: 14, height: 1.35),
           ),
         ],
-        const SizedBox(height: 16),
-        OutlinedButton(
-          style: OutlinedButton.styleFrom(
-            foregroundColor: accent,
-            backgroundColor: const Color(0xff211f2d),
-            side: const BorderSide(color: Color(0xff403755)),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-            ),
+        if (widget.preview?.summary.isNotEmpty == true) ...[
+          const SizedBox(height: 10),
+          Text(
+            widget.preview!.summary,
+            style: const TextStyle(color: muted, height: 1.45),
           ),
-          onPressed: () => chooseStatus(item),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: AnimatedSwitcher(
-                  duration: motion(context),
-                  child: Text(
-                    item.status,
-                    key: ValueKey(item.status),
-                    style: const TextStyle(fontWeight: FontWeight.w600),
+        ],
+        const SizedBox(height: 16),
+        if (draft != null)
+          OutlinedButton.icon(
+            onPressed: saving
+                ? null
+                : () async {
+                    if (await savePreview() != null) {
+                      message('Добавлено в библиотеку');
+                    }
+                  },
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+            ),
+            icon: const Icon(Icons.bookmark_add_outlined, size: 19),
+            label: Text(
+              saving ? 'Сохранение…' : 'В библиотеку',
+              textAlign: TextAlign.center,
+            ),
+          )
+        else
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              foregroundColor: accent,
+              backgroundColor: const Color(0xff211f2d),
+              side: const BorderSide(color: Color(0xff403755)),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+            ),
+            onPressed: () => chooseStatus(item),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: AnimatedSwitcher(
+                    duration: motion(context),
+                    child: Text(
+                      item.status,
+                      key: ValueKey(item.status),
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 5),
-              const Icon(Icons.keyboard_arrow_down_rounded, size: 19),
-            ],
+                const SizedBox(width: 5),
+                const Icon(Icons.keyboard_arrow_down_rounded, size: 19),
+              ],
+            ),
           ),
-        ),
       ],
     );
   }
@@ -224,13 +355,21 @@ class _TitlePageState extends State<TitlePage> {
               borderRadius: BorderRadius.circular(18),
             ),
           ),
-          onPressed: () => read(item),
+          onPressed: saving ? null : () => read(item),
           icon: const Icon(Icons.menu_book_rounded, size: 21),
           label: const Text(
             'Читать главы',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
           ),
         ),
+        if (draft != null) ...[
+          const SizedBox(height: 8),
+          const Text(
+            'При открытии глав книга сохранится в библиотеке.',
+            style: TextStyle(color: muted, fontSize: 12),
+            textAlign: TextAlign.center,
+          ),
+        ],
         TextButton.icon(
           style: TextButton.styleFrom(foregroundColor: muted),
           onPressed: () => open(source.contents),
@@ -393,9 +532,9 @@ class _TitlePageState extends State<TitlePage> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.shelf,
     builder: (context, _) {
-      final item = widget.shelf.items
-          .where((i) => i.id == widget.id)
-          .firstOrNull;
+      final item =
+          widget.shelf.items.where((i) => i.id == widget.id).firstOrNull ??
+          draft;
       final source = item?.source;
       if (item == null || source == null) {
         return Scaffold(
@@ -435,7 +574,7 @@ class _TitlePageState extends State<TitlePage> {
             ),
             IconButton(
               tooltip: 'Обновить карточку',
-              onPressed: busy ? null : () => refresh(source),
+              onPressed: busy || saving ? null : () => refresh(source),
               icon: AnimatedSwitcher(
                 duration: motion(context),
                 child: busy
@@ -466,6 +605,14 @@ class _TitlePageState extends State<TitlePage> {
                     children: [
                       header(item, source, box.maxWidth - padding * 2),
                       const SizedBox(height: 16),
+                      if (previewError && draft != null)
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 16),
+                          child: Text(
+                            'Описание недоступно. Нажмите ↻ для повторной загрузки.',
+                            style: TextStyle(color: muted),
+                          ),
+                        ),
                       if (info == null)
                         const Text(
                           'Ссылка сохранена. Нажмите ↻, чтобы загрузить описание и обложку.',

@@ -108,7 +108,7 @@ void main() {
         final shelf = _Shelf(db, library)
           ..items = const [Item('book', 'Пример')];
         await t.pumpWidget(
-          DreamLib(const [], History((_, _) async {}), shelf: shelf),
+          DreamLib(History((_, _) async {}), shelf: shelf),
         );
         await t.pumpAndSettle();
         final tab = size.width < 600

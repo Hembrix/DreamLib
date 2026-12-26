@@ -212,6 +212,38 @@ void main() {
     }
   });
 
+  test(
+    'Rate limit uses the GitHub release page without guessing APK names',
+    () async {
+      final saved = await github.check();
+      String location = '$project/tag/v0.10.0';
+      reply = (request) async => request.method == 'HEAD'
+          ? http.Response('', 302, headers: {'location': location})
+          : http.Response(
+              'rate limit',
+              403,
+              headers: {'x-ratelimit-remaining': '0'},
+            );
+      expect(await github.check(previous: saved), same(saved));
+      expect(calls.last.url.toString(), '$project/latest');
+      expect(calls.last.headers['if-none-match'], isNull);
+      location = '$project/tag/v0.11.0';
+      final next = await github.check(previous: saved);
+      expect(next.release!.version.toString(), '0.11.0');
+      expect(next.release!.apk, isNull);
+      expect(next.etag, isNull);
+      for (final url in [
+        'https://other.invalid/tag/v1.0.0',
+        '$project/tag/v1.0.0-beta',
+        '$project/tag/v0.11.0?download=1',
+        '$project/download/v1.1.1',
+      ]) {
+        location = url;
+        await expectLater(github.check(), throwsFormatException);
+      }
+    },
+  );
+
   test('Disabling automatic checks persists across starts and still allows manual checks', () async {
     final updates = make();
     await updates.automaticChecks(false);

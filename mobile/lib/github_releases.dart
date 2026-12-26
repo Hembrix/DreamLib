@@ -83,6 +83,13 @@ class AppRelease {
     return AppRelease._(tag, version, null, null);
   }
 
+  factory AppRelease.fromReleasePage(String location) {
+    final tag = location.split('/').last;
+    final release = AppRelease._(tag, _parse(tag), null, null);
+    if (location != release.page.toString()) throw _invalid;
+    return release;
+  }
+
   Map<String, Object> toMap() => {'tag': tag, 'file': ?file, 'bytes': ?bytes};
 }
 
@@ -116,6 +123,31 @@ class GitHubReleases {
     }
   }
 
+  // GitHub's shared anonymous API quota can run out on a mobile network.
+  // Only inspect the official latest-release redirect, never follow it or
+  // infer an APK filename from a tag.
+  Future<ReleaseCheck> _releasePage(
+    http.Client client,
+    ReleaseCheck? previous,
+  ) async {
+    final request =
+        http.Request(
+            'HEAD',
+            Uri.https('github.com', '/$_project/releases/latest'),
+          )
+          ..followRedirects = false
+          ..headers['User-Agent'] = 'DreamLib-Android';
+    final response = await client.send(request);
+    final location = response.headers['location'];
+    if (!const {301, 302, 307, 308}.contains(response.statusCode) ||
+        location == null) {
+      throw _invalid;
+    }
+    final release = AppRelease.fromReleasePage(location);
+    if (previous?.release?.tag == release.tag) return previous!;
+    return ReleaseCheck(release);
+  }
+
   Future<ReleaseCheck> _read(http.Client client, ReleaseCheck? previous) async {
     final condition = previous?.release != null && validEtag(previous?.etag);
     final req = http.Request('GET', latest)..followRedirects = false;
@@ -126,6 +158,12 @@ class GitHubReleases {
     });
     final response = await client.send(req);
     if (response.statusCode == 304 && condition) return previous!;
+    if (response.statusCode == 429 ||
+        (response.statusCode == 403 &&
+            response.headers['x-ratelimit-remaining'] == '0')) {
+      await response.stream.listen(null).cancel();
+      return _releasePage(client, previous);
+    }
     if (response.statusCode == 404 && previous?.release == null) {
       return const ReleaseCheck(null);
     }

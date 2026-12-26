@@ -27,7 +27,7 @@ void main() {
     final shelf = Shelf(db);
     await shelf.add('Мой тайтл', link: source(1).original);
     await shelf.status(shelf.items.single, 'Читаю');
-    final bytes = File('assets/1-1.png').readAsBytesSync();
+    final bytes = unpack(File('../demo/1.cbz').readAsBytesSync()).first.content;
     await shelf.saveTitle(source(2), info: info, cover: bytes);
     await shelf.saveTitle(source(2));
     final restored = Shelf(db);
@@ -67,12 +67,7 @@ void main() {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(360, 800);
       addTearDown(tester.view.reset);
-      final chapters = chaptersFromHtml(
-        File('assets/index.html').readAsStringSync(),
-      );
-      await tester.pumpWidget(
-        DreamLib(chapters, History((_, _) async {}), shelf: shelf),
-      );
+      await tester.pumpWidget(DreamLib(History((_, _) async {}), shelf: shelf));
       expect(find.byType(SliverGrid), findsOneWidget);
       await tester.tap(find.text('Книга'));
       await tester.pumpAndSettle();
