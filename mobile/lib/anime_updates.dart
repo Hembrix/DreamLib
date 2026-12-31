@@ -5,10 +5,12 @@ import 'anime_models.dart';
 import 'anime_screen.dart';
 import 'anime_watch.dart';
 import 'style.dart';
+import 'subscription_header.dart';
 
 class AnimeUpdates extends StatefulWidget {
   final AnimeLibrary library;
-  const AnimeUpdates(this.library, {super.key});
+  final bool onlyFresh;
+  const AnimeUpdates(this.library, {this.onlyFresh = false, super.key});
   @override
   State<AnimeUpdates> createState() => _AnimeUpdatesState();
 }
@@ -58,7 +60,7 @@ class _AnimeUpdatesState extends State<AnimeUpdates> {
         : library.caughtUp(release)
         ? 'Ждём продолжения'
         : 'Вышло · ${release.episodes.length}${release.total == null ? "" : " из ${release.total}"}';
-    return '${release.info.source.label}  ·  $subtitle';
+    return subtitle;
   }
 
   Widget tile(AnimeWatchState row) {
@@ -76,35 +78,35 @@ class _AnimeUpdatesState extends State<AnimeUpdates> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            ListTile(
-              onTap: () => open(row),
-              title: Text(
-                row.release.info.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w700),
+            SubscriptionHeader(
+              cover: AnimePoster(
+                row.release.info,
+                bytes: library.items[row.key]?.cover,
+                network: false,
               ),
-              subtitle: Text(
-                status(row),
-                style: TextStyle(
-                  color: row.failed
-                      ? Theme.of(context).colorScheme.error
-                      : muted,
-                  fontSize: 13,
-                ),
-              ),
-              trailing: const Icon(Icons.chevron_right_rounded),
+              title: row.release.info.title,
+              subtitle: row.release.info.source.label,
+              detail: widget.onlyFresh && !row.failed ? null : status(row),
+              failed: row.failed,
+              onOpen: () => open(row),
             ),
             if (fresh.isNotEmpty) ...[
-              const Divider(height: 1),
+              const Divider(height: 1, indent: 16, endIndent: 16),
               for (final episode in fresh.take(all ? fresh.length : 3))
                 ListTile(
                   onTap: () => open(row, episode),
+                  contentPadding: const EdgeInsets.only(left: 16, right: 4),
+                  minLeadingWidth: 18,
+                  horizontalTitleGap: 10,
                   leading: const Icon(
                     Icons.play_circle_outline_rounded,
+                    size: 19,
                     color: accent,
                   ),
-                  title: Text(episode.label),
+                  title: Text(
+                    episode.label,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                   subtitle: episode.name.isEmpty
                       ? null
                       : Text(
@@ -157,22 +159,25 @@ class _AnimeUpdatesState extends State<AnimeUpdates> {
           : state.failed
           ? 1
           : 2;
-      final rows = library.subscriptions.values.toList()
-        ..sort((a, b) {
-          final compare = rank(a).compareTo(rank(b));
-          return compare != 0 ? compare : b.checked.compareTo(a.checked);
-        });
+      final rows =
+          library.subscriptions.values
+              .where((row) => !widget.onlyFresh || row.fresh.isNotEmpty)
+              .toList()
+            ..sort((a, b) {
+              final compare = rank(a).compareTo(rank(b));
+              return compare != 0 ? compare : b.checked.compareTo(a.checked);
+            });
       if (rows.isEmpty) return const SizedBox.shrink();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Padding(
-            padding: EdgeInsets.only(top: 6, bottom: 10),
-            child: Text(
-              'Аниме',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
-            ),
+          Text(
+            widget.onlyFresh
+                ? 'Новые серии · ${library.fresh}'
+                : 'Аниме · ${rows.length}',
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
           ),
+          const SizedBox(height: 10),
           for (final row in rows.take(limit)) tile(row),
           if (limit < rows.length)
             TextButton(

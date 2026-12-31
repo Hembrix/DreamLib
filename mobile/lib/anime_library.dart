@@ -4,6 +4,7 @@ import 'package:sembast/blob.dart';
 import 'package:sembast/sembast.dart';
 
 import 'anilibria.dart';
+import 'anime_providers.dart';
 import 'anime_watch.dart';
 import 'dream_cast.dart';
 
@@ -79,7 +80,7 @@ class DreamPlayer {
     }
     await _channel.invokeMethod<void>('play', {
       'id': release.info.id,
-      'source': release.info.source.name,
+      'source': release.info.source.id,
       'title': release.info.title,
       'index': start,
       'episodes': [
@@ -101,6 +102,7 @@ class AnimeLibrary extends ChangeNotifier {
   final AniLibria api;
   final DreamPlayer player;
   final DreamCast dream;
+  late final providers = AnimeProviders(api: api, dream: dream);
   final AnimeWatch? watch;
   Map<String, AnimeWatchState> subscriptions = {};
   int get fresh => subscriptions.values.fold(0, (n, s) => n + s.fresh.length);
@@ -113,17 +115,9 @@ class AnimeLibrary extends ChangeNotifier {
     this.watch,
   });
 
-  Future<AnimeRelease> resolve(AnimeLink link) {
-    if (link.catalog) throw const FormatException('Укажите ссылку на релиз');
-    return link.source == AnimeSource.dreamCast
-        ? dream.release(link.value)
-        : api.resolve(link);
-  }
+  Future<AnimeRelease> resolve(AnimeLink link) => providers.resolve(link);
 
-  Future<AnimeRelease> refresh(AnimeSummary info) =>
-      info.source == AnimeSource.dreamCast
-      ? dream.release(info.alias)
-      : api.release(info.id.toString());
+  Future<AnimeRelease> refresh(AnimeSummary info) => providers.refresh(info);
 
   final _store = stringMapStoreFactory.store('anime_v1');
   Map<String, SavedAnime> items = {};
@@ -216,18 +210,26 @@ class AnimeLibrary extends ChangeNotifier {
   }
 
   Future<void> save(AnimeRelease data, {bool refresh = false}) async {
+    await _write(data, refresh: refresh);
+    await reload();
+  }
+
+  Future<bool> _write(
+    AnimeRelease data, {
+    required bool refresh,
+    int? added,
+  }) async {
     final id = data.info.key;
     final record = _store.record(id);
     final old = items[id];
     final cover =
         old?.cover != null && old!.release.info.poster == data.info.poster
         ? old.cover
-        : data.info.source == AnimeSource.dreamCast
-        ? await dream.cover(data.info)
-        : await api.cover(data.info);
+        : await providers[data.info.source].cover(data.info);
     final stored = await db.transaction((tx) async {
       final prior = await record.get(tx);
       if (refresh && prior == null) return false;
+      if (added != null && prior?['time'] != added) return false;
       await record.put(tx, {
         ...?prior,
         'time': prior?['time'] ?? DateTime.now().millisecondsSinceEpoch,
@@ -237,7 +239,53 @@ class AnimeLibrary extends ChangeNotifier {
       return true;
     });
     if (stored) await watch?.update(data);
-    await reload();
+    return stored;
+  }
+
+  /// Refresh the requested titles only. Each site has one sequential queue,
+  /// so a slow server doesn't block the others or receive a burst of calls.
+  Future<List<SavedAnime>> refreshSaved(
+    Iterable<SavedAnime> selection, {
+    required bool Function() stopped,
+    required void Function(int) progress,
+  }) async {
+    final bySite = <AnimeSource, List<SavedAnime>>{};
+    final seen = <String>{};
+    for (final item in selection) {
+      final info = item.release.info;
+      if (seen.add(info.key)) (bySite[info.source] ??= []).add(item);
+    }
+    final failures = <SavedAnime>[];
+    final groups = bySite.values.iterator;
+    var done = 0;
+    var changed = false;
+
+    Future<void> runSite() async {
+      while (!stopped() && groups.moveNext()) {
+        final group = groups.current;
+        for (final item in group) {
+          if (stopped()) return;
+          final info = item.release.info;
+          try {
+            if (items[info.key]?.added != item.added) continue;
+            final latest = await refresh(info);
+            if (await _write(latest, refresh: true, added: item.added)) {
+              changed = true;
+            }
+          } catch (_) {
+            if (items[info.key]?.added == item.added) failures.add(item);
+          } finally {
+            progress(++done);
+          }
+        }
+      }
+    }
+
+    await Future.wait([
+      for (var n = 0; n < bySite.length && n < 3; n++) runSite(),
+    ]);
+    if (changed) await reload();
+    return failures;
   }
 
   Future<void> follow(AnimeRelease data) async {

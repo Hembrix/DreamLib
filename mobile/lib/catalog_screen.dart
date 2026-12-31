@@ -3,11 +3,14 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'browse_controls.dart';
 import 'catalog_filters.dart';
 import 'catalog_session.dart';
 import 'library.dart';
 import 'manga_catalog.dart';
 import 'shelf.dart';
+import 'saved_catalog.dart';
+import 'source_picker.dart';
 import 'style.dart';
 import 'title_page.dart';
 
@@ -18,11 +21,15 @@ class CatalogScreen extends StatefulWidget {
   final VoidCallback? paste;
   final VoidCallback? openSite;
   final bool adding;
+  final SourcePreferences preferences;
+  final Widget Function(String) tabs;
   const CatalogScreen(
     this.catalog,
     this.shelf,
     this.history, {
     required this.paste,
+    required this.preferences,
+    required this.tabs,
     required this.openSite,
     this.adding = false,
     super.key,
@@ -77,7 +84,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
       catalog.feed.offset = scroll.offset.clamp(0.0, double.infinity);
     }
     unawaited(catalog.select(value));
-    widget.history.settings?.setString('catalog.site', value.name);
+    widget.history.settings?.setString('catalog.site', value.id);
     final offset = catalog.feed.offset;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && catalog.site == value && scroll.hasClients) {
@@ -106,227 +113,139 @@ class _CatalogScreenState extends State<CatalogScreen> {
     await catalog.apply(selected);
   }
 
-  void open(CatalogTitle book, Item? saved) {
-    FocusScope.of(context).unfocus();
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => saved != null
-            ? TitlePage(widget.shelf, saved.id, widget.history)
-            : TitlePage(
-                widget.shelf,
-                book.key,
-                widget.history,
-                preview: book,
-                api: catalog.api,
-                previewCover: catalog.covers.request(book),
-              ),
+  Widget searchBar() => SourceSearch<MangaSite>(
+    sources: MangaSite.values,
+    selected: catalog.site,
+    preferences: widget.preferences,
+    onSelect: select,
+    controller: search,
+    hint:
+        MediaQuery.sizeOf(context).width <
+            MediaQuery.textScalerOf(context).scale(310)
+        ? 'Поиск манги'
+        : 'Поиск по названию',
+    onChanged: (v) {
+      top();
+      catalog.search(v);
+    },
+    onSubmitted: submit,
+    onClear: clear,
+    action: IconButton.filledTonal(
+      tooltip: 'Фильтры каталога',
+      style: IconButton.styleFrom(
+        minimumSize: const Size(50, 50),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        backgroundColor: catalog.filtered ? accent : softPanel,
+        foregroundColor: catalog.filtered ? ink : accent,
       ),
-    );
-  }
-
-  Widget heading(BuildContext context, double width) {
-    final compact = MediaQuery.textScalerOf(context).scale(16) > 20;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Row(
-        children: [
-          Expanded(
-            child: FittedBox(
-              alignment: Alignment.centerLeft,
-              fit: BoxFit.scaleDown,
-              child: const Text(
-                'Каталог',
-                style: TextStyle(
-                  fontSize: 29,
-                  height: 1.2,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -1,
-                ),
-              ),
-            ),
-          ),
-          if (compact)
-            IconButton(
-              tooltip: 'Вставить ссылку',
-              onPressed: widget.paste,
-              icon: const Icon(Icons.add_link_rounded, color: accent),
-            )
-          else
-            ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: width * .5),
-              child: TextButton(
-                onPressed: widget.paste,
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 5),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (width >= 325) ...[
-                      const Icon(Icons.add_link_rounded, size: 19),
-                      const SizedBox(width: 6),
-                    ],
-                    const Flexible(
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text('Вставить ссылку'),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          IconButton(
-            tooltip: 'Открыть ${catalog.site.label} в браузере',
-            onPressed: widget.openSite,
-            icon: const Icon(Icons.open_in_new_rounded),
-          ),
-        ],
+      onPressed: filters,
+      icon: Badge.count(
+        count: catalog.feed.filter.count,
+        isLabelVisible: catalog.filtered,
+        backgroundColor: ink,
+        textColor: Colors.white,
+        child: const Icon(Icons.tune_rounded),
       ),
-    );
-  }
+    ),
+  );
 
-  Widget platforms() => DecoratedBox(
-    decoration: const BoxDecoration(color: panel, borderRadius: radius),
-    child: Padding(
-      padding: const EdgeInsets.all(4),
-      child: Row(
-        children: [
-          for (final site in MangaSite.values)
-            Expanded(
-              child: Semantics(
-                selected: site == catalog.site,
-                button: true,
-                child: Material(
-                  animationDuration: motion(context, 150),
-                  color: site == catalog.site ? accent : panel,
-                  borderRadius: BorderRadius.circular(14),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    onTap: () => select(site),
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      alignment: Alignment.center,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 8,
-                      ),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          site.label,
-                          style: TextStyle(
-                            fontSize: 15,
-                            color: site == catalog.site ? ink : muted,
-                            fontWeight: FontWeight.w700,
-                          ),
+  Widget sorting() => LayoutBuilder(
+    builder: (context, box) {
+      final scaler = MediaQuery.textScalerOf(context);
+      final compact = box.maxWidth < scaler.scale(338);
+      final twoRows = box.maxWidth < scaler.scale(274);
+      Widget choice(MangaOrder order) {
+        final active = catalog.order == order;
+        final label = switch (order) {
+          MangaOrder.popular when compact && !twoRows => 'Топ',
+          MangaOrder.rating => 'Рейтинг',
+          _ => order.label,
+        };
+        return Semantics(
+          selected: active,
+          button: true,
+          label: order.label,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () {
+              if (active) return;
+              FocusScope.of(context).unfocus();
+              top();
+              unawaited(catalog.sort(order));
+            },
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 46),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(height: 9),
+                  ExcludeSemantics(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          color: active ? accent : muted,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
                         ),
                       ),
                     ),
                   ),
-                ),
+                  const SizedBox(height: 6),
+                  AnimatedContainer(
+                    duration: motion(context, 180),
+                    height: 3,
+                    width: active ? 28 : 0,
+                    decoration: const BoxDecoration(
+                      color: accent,
+                      borderRadius: radius,
+                    ),
+                  ),
+                ],
               ),
+            ),
+          ),
+        );
+      }
+
+      if (twoRows) {
+        return Wrap(
+          children: [
+            for (final order in MangaOrder.values)
+              SizedBox(width: box.maxWidth / 2, child: choice(order)),
+          ],
+        );
+      }
+      return Row(
+        children: [
+          for (final order in MangaOrder.values)
+            Expanded(
+              flex: switch (order) {
+                MangaOrder.popular => compact ? 6 : 11,
+                MangaOrder.updates => 11,
+                _ => 9,
+              },
+              child: choice(order),
             ),
         ],
-      ),
-    ),
+      );
+    },
   );
 
-  Widget searchBar() => Padding(
-    padding: const EdgeInsets.only(top: 12),
-    child: Row(
-      children: [
-        Expanded(
-          child: TextField(
-            controller: search,
-            autocorrect: false,
-            textInputAction: TextInputAction.search,
-            onChanged: (v) {
-              top();
-              catalog.search(v);
-            },
-            onSubmitted: submit,
-            decoration: InputDecoration(
-              hintText: 'Поиск по названию',
-              hintMaxLines: 1,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 10,
-                vertical: 14,
-              ),
-              prefixIcon: const Icon(Icons.search_rounded),
-              suffixIcon: catalog.text.isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip: 'Очистить поиск',
-                      onPressed: clear,
-                      icon: const Icon(Icons.close_rounded),
-                    ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 10),
-        IconButton.filledTonal(
-          tooltip: 'Фильтры каталога',
-          style: IconButton.styleFrom(
-            minimumSize: const Size(50, 50),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-            ),
-            backgroundColor: catalog.filtered ? accent : softPanel,
-            foregroundColor: catalog.filtered ? ink : accent,
-          ),
-          onPressed: filters,
-          icon: Badge.count(
-            count: catalog.feed.filter.count,
-            isLabelVisible: catalog.filtered,
-            backgroundColor: ink,
-            textColor: Colors.white,
-            child: const Icon(Icons.tune_rounded),
-          ),
-        ),
-      ],
-    ),
-  );
-
-  Widget sorting() => SingleChildScrollView(
-    key: const PageStorageKey('catalog-sort'),
-    scrollDirection: Axis.horizontal,
-    child: Row(
-      children: [
-        for (final order in MangaOrder.values)
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: ChoiceChip(
-              showCheckmark: false,
-              selected: catalog.order == order,
-              label: Text(order.label),
-              selectedColor: const Color(0xff3d335c),
-              backgroundColor: panel,
-              side: BorderSide.none,
-              labelStyle: TextStyle(
-                color: catalog.order == order ? const Color(0xffe6deff) : muted,
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-              ),
-              onSelected: (_) {
-                if (catalog.order == order) return;
-                FocusScope.of(context).unfocus();
-                top();
-                unawaited(catalog.sort(order));
-              },
-            ),
-          ),
-      ],
-    ),
-  );
-
-  Widget queryBar(double width) => Column(
+  Widget queryBar() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      heading(context, width),
-      platforms(),
+      CatalogHeading(
+        catalog.site,
+        paste: widget.paste,
+        openSite: widget.openSite,
+      ),
+      widget.tabs(search.text),
       searchBar(),
-      const SizedBox(height: 8),
+      const SizedBox(height: 6),
       sorting(),
       if (catalog.filtered)
         Padding(
@@ -460,6 +379,11 @@ class _CatalogScreenState extends State<CatalogScreen> {
           for (final item in widget.shelf.items)
             if (item.source case final source?) source.key: item,
         };
+        final local =
+            feed.error != null && feed.titles.isEmpty && !catalog.filtered
+            ? savedBooks(saved.values, catalog.site, catalog.text)
+            : const <CatalogTitle>[];
+        final titles = local.isEmpty ? feed.titles : local;
         final columns = (box.maxWidth / 158).round().clamp(2, 6);
         const gap = 12.0;
         final width = (box.maxWidth - gap * (columns - 1)) / columns;
@@ -477,8 +401,40 @@ class _CatalogScreenState extends State<CatalogScreen> {
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 slivers: [
-                  SliverToBoxAdapter(child: queryBar(box.maxWidth)),
-                  if (feed.titles.isNotEmpty)
+                  SliverToBoxAdapter(child: queryBar()),
+                  if (local.isNotEmpty)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              feed.error!,
+                              style: const TextStyle(color: muted),
+                            ),
+                            Wrap(
+                              alignment: WrapAlignment.spaceBetween,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  'Из библиотеки · ${local.length}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 17,
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: catalog.retry,
+                                  child: const Text('Повторить'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  if (titles.isNotEmpty)
                     SliverGrid.builder(
                       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                         crossAxisCount: columns,
@@ -486,9 +442,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
                         crossAxisSpacing: gap,
                         mainAxisExtent: height,
                       ),
-                      itemCount: feed.titles.length,
+                      itemCount: titles.length,
                       itemBuilder: (context, index) {
-                        final book = feed.titles[index];
+                        final book = titles[index];
                         final item = saved[book.key];
                         return Reveal(
                           key: ValueKey(book.key),
@@ -498,12 +454,19 @@ class _CatalogScreenState extends State<CatalogScreen> {
                             coverHeight,
                             catalog.covers,
                             item,
-                            () => open(book, item),
+                            () => openCatalogTitle(
+                              context,
+                              widget.shelf,
+                              widget.history,
+                              catalog,
+                              book,
+                              item,
+                            ),
                           ),
                         );
                       },
                     ),
-                  SliverToBoxAdapter(child: footer(feed)),
+                  if (local.isEmpty) SliverToBoxAdapter(child: footer(feed)),
                   const SliverToBoxAdapter(child: SizedBox(height: 24)),
                 ],
               ),
@@ -532,6 +495,64 @@ class _CatalogScreenState extends State<CatalogScreen> {
           ],
         );
       },
+    ),
+  );
+}
+
+void openCatalogTitle(
+  BuildContext context,
+  Shelf shelf,
+  History history,
+  CatalogSession catalog,
+  CatalogTitle book,
+  Item? saved,
+) {
+  FocusScope.of(context).unfocus();
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => saved != null
+          ? TitlePage(shelf, saved.id, history)
+          : TitlePage(
+              shelf,
+              book.key,
+              history,
+              preview: book,
+              api: catalog.api,
+              previewCover: catalog.covers.request(book),
+            ),
+    ),
+  );
+}
+
+class CatalogCover extends StatelessWidget {
+  final CatalogTitle book;
+  final CatalogCovers covers;
+  final Item? saved;
+  const CatalogCover(this.book, this.covers, this.saved, {super.key});
+
+  @override
+  Widget build(BuildContext context) => Hero(
+    tag: 'cover/${saved?.id ?? book.key}',
+    child: ColoredBox(
+      color: panel,
+      child: FutureBuilder<Uint8List?>(
+        future: saved?.cover == null ? covers.request(book) : null,
+        initialData: saved?.cover,
+        builder: (context, snapshot) {
+          final bytes = saved?.cover ?? snapshot.data;
+          const missing = Center(
+            child: Icon(Icons.auto_stories_outlined, size: 32, color: muted),
+          );
+          if (bytes == null) return missing;
+          return Image.memory(
+            bytes,
+            fit: BoxFit.cover,
+            alignment: Alignment.topCenter,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => missing,
+          );
+        },
+      ),
     ),
   );
 }
@@ -569,36 +590,7 @@ class _Tile extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Hero(
-                      tag: 'cover/${saved?.id ?? book.key}',
-                      child: ColoredBox(
-                        color: panel,
-                        child: FutureBuilder<Uint8List?>(
-                          future: saved?.cover == null
-                              ? covers.request(book)
-                              : null,
-                          initialData: saved?.cover,
-                          builder: (context, snapshot) {
-                            final bytes = saved?.cover ?? snapshot.data;
-                            const missing = Center(
-                              child: Icon(
-                                Icons.auto_stories_outlined,
-                                size: 32,
-                                color: muted,
-                              ),
-                            );
-                            if (bytes == null) return missing;
-                            return Image.memory(
-                              bytes,
-                              fit: BoxFit.cover,
-                              alignment: Alignment.topCenter,
-                              gaplessPlayback: true,
-                              errorBuilder: (_, _, _) => missing,
-                            );
-                          },
-                        ),
-                      ),
-                    ),
+                    CatalogCover(book, covers, saved),
                     if (book.rating != null)
                       Positioned(
                         top: 8,

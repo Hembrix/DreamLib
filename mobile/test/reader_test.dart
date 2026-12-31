@@ -103,9 +103,7 @@ void main() {
   testWidgets('Resume directly from library and jump to a valid page', (
     tester,
   ) async {
-    final history = History((_, _) async {})
-      ..last = '1'
-      ..positions['1'] = 1.5;
+    final history = History((_, _) async {})..save('1', 1.5);
     final db = await tester.runAsync(
       () => memory.databaseFactoryMemory.openDatabase('reader'),
     );

@@ -9,6 +9,21 @@ class VideoOriginTest {
     private val master = "https://play.dreamerscast.com/hls/mock/1,1080,720,low,aac,.mp4.urlset/master.m3u8"
     private val variant = "https://cache.libria.fun/videos/34/2/720/demo.m3u8?temporary=yes"
 
+    @Test fun everyProviderRoundTripsWithoutUsingRegistryOrder() {
+        for (origin in VideoOrigin.entries) {
+            assertEquals(origin, VideoOrigin.fromChannel(origin.channelId))
+            assertEquals(origin, VideoOrigin.fromSeries(origin.series(99)))
+        }
+        assertTrue(cast.adaptive)
+        assertFalse(libria.adaptive)
+        assertTrue(cast.validPosition(2, "ep-3"))
+        assertFalse(cast.validPosition(2, "ep-2"))
+        assertThrows(IllegalArgumentException::class.java) { VideoOrigin.fromChannel(null) }
+        for (invalid in listOf("dc:1000000000", "dc:dc:34", ":34", "other:14", "+34")) {
+            assertThrows(IllegalArgumentException::class.java) { VideoOrigin.fromSeries(invalid) }
+        }
+    }
+
     @Test fun distinctPlaybackHistoryForSameId() {
         assertEquals("34", libria.series(34))
         assertEquals("dc:34", cast.series(34))

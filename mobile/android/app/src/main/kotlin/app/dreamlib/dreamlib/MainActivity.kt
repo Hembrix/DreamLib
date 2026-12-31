@@ -9,6 +9,7 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var video: VideoBridge? = null
+    private var updates: UpdateInstaller? = null
     private var appChannel: MethodChannel? = null
     private var readerChannel: MethodChannel? = null
     private var volumeKeys = false
@@ -17,6 +18,8 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         video = VideoBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        val installer = UpdateInstaller(this)
+        updates = installer
         appChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "app.dreamlib/app").also { channel ->
             channel.setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -25,6 +28,12 @@ class MainActivity : FlutterActivity() {
                         val info = packageManager.getPackageInfo(packageName, 0)
                         result.success(info.versionName)
                     }
+                    "updateDirectory" -> result.success(installer.directory.absolutePath)
+                    "installUpdate" -> installer.request(
+                        call.argument<String>("version"),
+                        call.argument<Number>("bytes")?.toLong(),
+                        result
+                    )
                     else -> result.notImplemented()
                 }
             }
@@ -72,7 +81,13 @@ class MainActivity : FlutterActivity() {
         return true
     }
 
+    override fun onResume() {
+        super.onResume()
+        updates?.resume()
+    }
+
     override fun onPause() {
+        updates?.pause()
         configureReader(false, false)
         super.onPause()
     }
@@ -83,6 +98,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        updates?.detach()
+        updates = null
         video?.detach()
         video = null
         appChannel?.setMethodCallHandler(null)

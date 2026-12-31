@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'title_source.dart';
+import 'library_query.dart';
 import 'download_queue.dart';
 import 'chapter_watch.dart';
 import 'anime_library.dart';
@@ -95,10 +96,26 @@ class Item {
     this.count = 0,
     this.status = 'В планах',
   });
-  bool matches(String query) =>
-      ('$title ${link?.host ?? 'CBZ'} ${info?.name ?? ''} ${info?.genres.join(' ') ?? ''}')
-          .toLowerCase()
-          .contains(query.trim().toLowerCase());
+  bool matches(String query) => matchesQuery(LibraryQuery(query));
+
+  bool matchesQuery(LibraryQuery query) {
+    if (query.empty) return true;
+    final titleSource = source;
+    return query.matches([
+      title,
+      link?.host ?? 'CBZ ZIP С устройства',
+      if (titleSource != null) ...[
+        titleSource.slug,
+        ...titleSource.provider.searchTerms,
+      ],
+      if (info case final data?) ...[
+        data.name,
+        ...data.genres,
+        ...data.branches,
+        ...data.translations.values,
+      ],
+    ]);
+  }
 }
 
 class Shelf extends ChangeNotifier {

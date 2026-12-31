@@ -58,9 +58,7 @@ internal data class Playlist(
             require(id > 0 && raw.size in 1..3000 && index in raw.indices)
             val episodes = raw.map { Episode.read(it as Map<*, *>, id, origin) }
             require(episodes.distinctBy { it.id }.size == episodes.size)
-            if (origin == VideoOrigin.DREAM_CAST) {
-                require(episodes.indices.all { episodes[it].id == "ep-${it + 1}" })
-            }
+            require(episodes.indices.all { origin.validPosition(it, episodes[it].id) })
             require(episodes[index].sources.isNotEmpty())
             return Playlist(origin.series(id), origin, data["title"] as String, index, episodes)
         }

@@ -6,6 +6,8 @@ import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
+import 'media_sources.dart';
+
 // Public page data is embedded as JSON. Never evaluate script contents.
 Iterable<Map> publicRows(String text) sync* {
   if (!text.startsWith('window["__RQ_')) return;
@@ -24,20 +26,21 @@ Iterable<Map> publicRows(String text) sync* {
 }
 
 class TitleSource {
-  final bool remanga;
+  final MangaSite provider;
   final String slug;
   final String? chapter;
   final Uri original;
-  TitleSource._(this.remanga, this.slug, this.chapter, this.original);
-  String get site => remanga ? 'ReManga' : 'MangaLib';
-  String get key =>
-      remanga ? 'remanga:$slug' : 'mangalib:${slug.split('--').first}';
-  Uri get page => remanga
-      ? Uri.https('remanga.org', '/manga/$slug/main')
-      : Uri.https('mangalib.me', '/ru/manga/$slug');
-  Uri get contents => remanga
-      ? Uri.https('remanga.org', '/manga/$slug/chapters')
-      : page.replace(queryParameters: {'section': 'chapters'});
+  TitleSource._(this.provider, this.slug, this.chapter, this.original);
+  bool get remanga => provider == MangaSite.remanga;
+  String get site => provider.label;
+  String get key => provider.key(slug);
+  Uri get page => provider.titlePage(slug);
+  Uri get contents => switch (provider) {
+    MangaSite.remanga => Uri.https(provider.host, '/manga/$slug/chapters'),
+    MangaSite.mangalib => page.replace(
+      queryParameters: {'section': 'chapters'},
+    ),
+  };
 
   static TitleSource? match(Uri uri) {
     try {
@@ -54,7 +57,7 @@ class TitleSource {
     }
     final path = uri.pathSegments.toList();
     if (path.isNotEmpty && path.last.isEmpty) path.removeLast();
-    if (uri.host == 'remanga.org' &&
+    if (uri.host == MangaSite.remanga.host &&
         path.length >= 2 &&
         path.length <= 3 &&
         path.first == 'manga' &&
@@ -64,13 +67,15 @@ class TitleSource {
       final chapter = RegExp(r'^\d{1,15}$').hasMatch(tail);
       if (!chapter && !['main', 'chapters'].contains(tail)) return null;
       return TitleSource._(
-        true,
+        MangaSite.remanga,
         path[1],
         chapter ? 'Глава · ID $tail' : null,
         uri,
       );
     }
-    if (uri.host != 'mangalib.me' || path.length < 2 || path.first != 'ru') {
+    if (uri.host != MangaSite.mangalib.host ||
+        path.length < 2 ||
+        path.first != 'ru') {
       return null;
     }
     if (path[1] == 'manga') path.removeAt(1);
@@ -78,7 +83,9 @@ class TitleSource {
         !RegExp(r'^\d{1,12}--[a-zA-Z0-9_-]{1,200}$').hasMatch(path[1])) {
       return null;
     }
-    if (path.length == 2) return TitleSource._(false, path[1], null, uri);
+    if (path.length == 2) {
+      return TitleSource._(MangaSite.mangalib, path[1], null, uri);
+    }
     if (path.length != 5 || path[2] != 'read') return null;
     final volume = RegExp(r'^v(\d{1,8}(?:\.\d{1,6})?)$').firstMatch(path[3]);
     final chapter = RegExp(r'^c(\d{1,8}(?:\.\d{1,6})?)$').firstMatch(path[4]);
@@ -90,7 +97,7 @@ class TitleSource {
       return null;
     }
     return TitleSource._(
-      false,
+      MangaSite.mangalib,
       path[1],
       'Том ${volume[1]} · Глава ${chapter[1]}',
       uri,
@@ -119,10 +126,13 @@ class TitleSource {
     } on FormatException {
       return false;
     }
-    return remanga
-        ? uri.host == 'remanga.org' && uri.path.startsWith('/media/titles/')
-        : uri.host == 'cover.cdnlibs.org' &&
-              uri.path.startsWith('/uploads/cover/');
+    return switch (provider) {
+      MangaSite.remanga =>
+        uri.host == provider.host && uri.path.startsWith('/media/titles/'),
+      MangaSite.mangalib =>
+        uri.host == 'cover.cdnlibs.org' &&
+            uri.path.startsWith('/uploads/cover/'),
+    };
   }
 
   Future<Uint8List?> cover(Uri? uri) async {
@@ -173,15 +183,29 @@ class TitleSource {
       final text = script.text.trim();
       try {
         if (script.attributes['type'] == 'application/ld+json') {
-          final obj = jsonDecode(text);
-          if (obj is! Map || obj['url'] is! String) continue;
-          final target = Uri.tryParse(obj['url']);
-          if (target != null &&
-              ['https', 'http'].contains(target.scheme) &&
-              match(target.replace(scheme: 'https'))?.key == key) {
-            ld = obj;
+          final json = jsonDecode(text);
+          for (final root in (json is List ? json : [json]).whereType<Map>()) {
+            final graph = root['@graph'];
+            for (final obj in [
+              root,
+              if (graph is List) ...graph.whereType<Map>(),
+            ]) {
+              if (obj['url'] is! String) continue;
+              final target = Uri.tryParse(obj['url']);
+              if (target == null ||
+                  !['https', 'http'].contains(target.scheme) ||
+                  match(target.replace(scheme: 'https'))?.key != key) {
+                continue;
+              }
+              // A WebPage node often shares the comic URL without its genres.
+              if (ld.isEmpty ||
+                  obj['@type'] == 'ComicSeries' ||
+                  (ld['@type'] != 'ComicSeries' && obj['genre'] != null)) {
+                ld = obj;
+              }
+            }
           }
-        } else if (remanga) {
+        } else if (provider == MangaSite.remanga) {
           for (final row in publicRows(text)) {
             if (row['dir'] == slug && row['main_name'] is String) {
               details = row;
@@ -195,9 +219,11 @@ class TitleSource {
     if (ld.isEmpty && details.isEmpty) {
       throw const FormatException('Не удалось подтвердить серию');
     }
-    final name = remanga
-        ? (details['main_name'] ?? meta('og:image:alt'))
-        : ld['name'];
+    final name = switch (provider) {
+      MangaSite.remanga =>
+        details['main_name'] ?? ld['name'] ?? meta('og:image:alt'),
+      MangaSite.mangalib => ld['name'],
+    };
     if (name is! String || name.trim().isEmpty) {
       throw const FormatException('Нет названия');
     }
@@ -210,7 +236,16 @@ class TitleSource {
             ?.replaceAll(RegExp(r'\s+'), ' ')
             .trim() ??
         '';
-    final genres = ld['genre'];
+    final genres = <String>{};
+    for (final field in [ld['genre'], details['genres']]) {
+      for (final raw in field is List ? field : [field]) {
+        final value = raw is Map ? raw['name'] : raw;
+        if (value is String && value.trim().isNotEmpty) {
+          genres.add(value.trim());
+        }
+      }
+      if (genres.isNotEmpty) break;
+    }
     final branches = <String>[];
     final translations = <String, String>{};
     if (details['branches'] case List rows) {
@@ -242,14 +277,14 @@ class TitleSource {
     String? start;
     if (details['first_chapter'] case Map first) {
       if (first['id'] case int id) {
-        start = Uri.https('remanga.org', '/manga/$slug/$id').toString();
+        start = Uri.https(provider.host, '/manga/$slug/$id').toString();
       }
     }
     final image = ld['image'] ?? meta('og:image');
     return TitleInfo(
       name.trim(),
       description,
-      genres is List ? genres.whereType<String>().toList() : [],
+      genres.toList(),
       branches,
       start,
       image is String ? Uri.tryParse(image) : null,

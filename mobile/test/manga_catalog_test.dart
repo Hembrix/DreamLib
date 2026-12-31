@@ -35,6 +35,48 @@ CatalogPage _page(String group, {bool more = true, String? seed}) {
 
 void main() {
   test(
+    'Reject contradictory metadata but keep unknown fields and the paging seed',
+    () {
+      const filter = CatalogFilter(
+        type: (id: 5, label: 'Манхва'),
+        status: (id: 1, label: 'Онгоинг'),
+        fromYear: 2022,
+        toYear: 2025,
+      );
+      final page = CatalogPage.parse(lib, 1, {
+        'meta': {'current_page': 1, 'has_next_page': true, 'seed': 'next-1'},
+        'data': [
+          for (final (id, status, type, year) in [
+            (1, 'Онгоинг', 'Манхва', 2022),
+            (2, 'Завершён', 'Манхва', 2023),
+            (3, 'Онгоинг', 'Манхва', 2026),
+            (4, 'Онгоинг', 'Манга', 2025),
+            (5, 'Онгоинг', 'Манхва', 2025),
+            (6, 'Онгоинг', 'Манхва', 2019),
+          ])
+            {
+              'slug_url': '$id--title',
+              'rus_name': 'Книга $id',
+              'type': {'label': type},
+              'status': {'label': status},
+              'releaseDateString': '$year г.',
+            },
+          {'slug_url': '7--book', 'rus_name': 'Название'},
+        ],
+      });
+      final visible = page.filtered(filter);
+      expect(visible.titles.map((e) => e.key), [
+        'mangalib:1',
+        'mangalib:5',
+        'mangalib:7',
+      ]);
+      expect(visible.more, isTrue);
+      expect(visible.seed, 'next-1');
+      expect(page.filtered(const CatalogFilter()).titles, hasLength(7));
+    },
+  );
+
+  test(
     'Each catalog keeps sort, search and filter parameters while paging',
     () {
       const filter = CatalogFilter(

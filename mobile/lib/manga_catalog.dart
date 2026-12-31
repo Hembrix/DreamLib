@@ -4,28 +4,27 @@ import 'package:http/http.dart' as http;
 
 import 'online.dart';
 import 'title_source.dart';
+import 'media_sources.dart';
+export 'media_sources.dart' show MangaSite;
 
-enum MangaSite {
-  remanga('ReManga', 'remanga.org'),
-  mangalib('MangaLib', 'mangalib.me');
+part 'manga_providers.dart';
 
-  final String label, host;
-  const MangaSite(this.label, this.host);
-  Uri get page => Uri.https(host, this == remanga ? '/catalog' : '/ru/catalog');
-  Uri get facets => this == remanga
-      ? Uri.https('api.remanga.org', '/api/forms/titles/', {'get': _fields})
-      : Uri.https('api.cdnlibs.org', '/api/constants', {'fields[]': _fields});
-  static const _fields = ['types', 'status', 'genres'];
+extension MangaCatalogEndpoint on MangaSite {
+  _MangaProvider get _provider => switch (this) {
+    MangaSite.remanga => const _ReManga(),
+    MangaSite.mangalib => const _MangaLib(),
+  };
+  Uri get facets => _provider.facets;
 }
 
 enum MangaOrder {
-  popular('Популярное', '-score', 'rating_score'),
-  updates('Обновления', '-chapter_date', 'last_chapter_at'),
-  recent('Новинки', '-id', 'created_at'),
-  rating('По рейтингу', '-avg_rating', 'rate_avg');
+  popular('Популярное'),
+  updates('Обновления'),
+  recent('Новинки'),
+  rating('По рейтингу');
 
-  final String label, remanga, mangalib;
-  const MangaOrder(this.label, this.remanga, this.mangalib);
+  final String label;
+  const MangaOrder(this.label);
 }
 
 typedef CatalogOption = ({int id, String label});
@@ -48,6 +47,25 @@ class CatalogFilter {
       (type == null ? 0 : 1) +
       (status == null ? 0 : 1) +
       (fromYear == null && toYear == null ? 0 : 1);
+
+  // An index can briefly disagree with a returned title's current metadata.
+  // Drop explicit contradictions. A missing field is not a negative match.
+  bool accepts(CatalogTitle title) {
+    bool differs(CatalogOption? selected, String value) =>
+        selected != null &&
+        value.isNotEmpty &&
+        selected.label.trim().toLowerCase() != value.trim().toLowerCase();
+    if (differs(type, title.type) || differs(status, title.status)) {
+      return false;
+    }
+    final year = int.tryParse(title.year);
+    if (year != null &&
+        (fromYear != null && year < fromYear! ||
+            toYear != null && year > toYear!)) {
+      return false;
+    }
+    return true;
+  }
 
   Iterable<String> get labels sync* {
     if (type != null) yield type!.label;
@@ -79,37 +97,7 @@ class CatalogQuery {
 
   Uri url(int page, {String? seed}) {
     if (page <= 0) throw ArgumentError.value(page);
-    final term = text.trim();
-    final f = filter;
-    final genres = f.genres.map((g) => '${g.id}').toSet().toList();
-    if (site == MangaSite.remanga) {
-      return Uri.https('api.remanga.org', '/api/v2/search/catalog/', {
-        'count': '30',
-        'page': '$page',
-        'ordering': order.remanga,
-        if (term.isNotEmpty) 'search': term,
-        if (f.type != null) 'types': '${f.type!.id}',
-        if (f.status != null) 'status': '${f.status!.id}',
-        if (genres.isNotEmpty) 'genres': genres,
-        if (f.fromYear != null) 'issue_year_gte': '${f.fromYear}',
-        if (f.toYear != null) 'issue_year_lte': '${f.toYear}',
-      });
-    }
-    return Uri.https('api.cdnlibs.org', '/api/manga', {
-      'site_id[]': '1',
-      'page': '$page',
-      'sort_by': order.mangalib,
-      'sort_type': 'desc',
-      if (order == MangaOrder.rating) 'rate_min': '50',
-      'fields[]': ['rate_avg', 'rate', 'releaseDate'],
-      if (term.isNotEmpty) 'q': term,
-      if (f.type != null) 'types[]': '${f.type!.id}',
-      if (f.status != null) 'status[]': '${f.status!.id}',
-      if (genres.isNotEmpty) 'genres[]': genres,
-      if (f.fromYear != null) 'year_min': '${f.fromYear}',
-      if (f.toYear != null) 'year_max': '${f.toYear}',
-      if (page > 1 && seed != null && _validSeed.hasMatch(seed)) 'seed': seed,
-    });
+    return site._provider.url(this, page, seed);
   }
 }
 
@@ -130,32 +118,7 @@ class CatalogOptions {
 
   factory CatalogOptions.parse(MangaSite site, Object? data) {
     if (data is! Map) throw _invalid;
-    final raw = data[site == MangaSite.remanga ? 'content' : 'data'];
-    if (raw is! Map) throw _invalid;
-    List<CatalogOption> read(String field) {
-      final items = raw[field];
-      if (items is! List || items.length > 600) throw _invalid;
-      final options = <int, CatalogOption>{};
-      for (final item in items.whereType<Map>()) {
-        final id = item['id'], sites = item['site_ids'];
-        final label = _name(item);
-        if (id is! int ||
-            id < 1 ||
-            label.isEmpty ||
-            item['is_hidden'] == true ||
-            (site == MangaSite.mangalib &&
-                sites is List &&
-                !sites.contains(1))) {
-          continue;
-        }
-        options[id] = (id: id, label: label);
-      }
-      if (options.isEmpty) throw _invalid;
-      return options.values.toList()
-        ..sort((a, b) => a.label.compareTo(b.label));
-    }
-
-    return CatalogOptions(read('types'), read('status'), read('genres'));
+    return site._provider.options(data);
   }
 }
 
@@ -185,78 +148,8 @@ class CatalogTitle {
     if (rating != null) '★ ${rating!.toStringAsFixed(1)}',
   ].where((s) => s.isNotEmpty).join(' · ');
 
-  static CatalogTitle? parse(MangaSite site, Map row) {
-    final rem = site == MangaSite.remanga;
-    if (row['is_forbidden'] == true) return null;
-    if (!rem &&
-        ((row['site'] != null && row['site'] != 1) ||
-            (row['model'] != null && row['model'] != 'manga'))) {
-      return null;
-    }
-    final slug = row[rem ? 'dir' : 'slug_url'];
-    if (slug is! String ||
-        slug.isEmpty ||
-        slug.length > 218 ||
-        slug.contains(RegExp(r'[/\\%?#]'))) {
-      return null;
-    }
-    if (!rem &&
-        row['id'] != null &&
-        slug.split('--').first != row['id'].toString()) {
-      return null;
-    }
-    final path = rem ? '/manga/$slug/main' : '/ru/manga/$slug';
-    final source = TitleSource.match(Uri.https(site.host, path));
-    if (source == null || source.slug != slug) return null;
-    final title = [
-      if (rem) row['main_name'] else row['rus_name'],
-      row['name'],
-      row[rem ? 'secondary_name' : 'eng_name'],
-    ].map((v) => _string(v, max: 480)).where((v) => v.isNotEmpty).firstOrNull;
-    if (title == null) return null;
-    final cover = row['cover'];
-    Uri? image;
-    if (cover is Map) {
-      for (final size
-          in rem ? ['mid', 'low', 'high'] : ['md', 'default', 'thumbnail']) {
-        final url = cover[size];
-        if (url is! String || url.length > 2048 || url.isEmpty) continue;
-        final img = Uri.tryParse(url);
-        if (img == null) continue;
-        final full =
-            rem &&
-                !img.hasScheme &&
-                !img.hasAuthority &&
-                img.path.startsWith('/media/titles/')
-            ? img.replace(scheme: 'https', host: site.host)
-            : img;
-        if (source.allowsCover(full)) {
-          image = full;
-          break;
-        }
-      }
-    }
-    final date = rem ? row['issue_year'] : row['releaseDateString'];
-    final score = rem
-        ? row['avg_rating']
-        : row['rating'] is Map
-        ? row['rating']['average']
-        : null;
-    final rating = double.tryParse('$score');
-    final genres = row['genres'];
-    return CatalogTitle(
-      source,
-      title,
-      type: _name(row['type']),
-      status: _name(row['status']),
-      year: _year.firstMatch('$date')?.group(0) ?? '',
-      rating: rating != null && rating > 0 && rating <= 10 ? rating : null,
-      cover: image,
-      genres: genres is List
-          ? genres.map(_name).where((g) => g.isNotEmpty).take(32).toList()
-          : const [],
-    );
-  }
+  static CatalogTitle? parse(MangaSite site, Map row) =>
+      site._provider.title(row);
 }
 
 class CatalogPage {
@@ -272,52 +165,14 @@ class CatalogPage {
 
   factory CatalogPage.parse(MangaSite site, int page, Object? body) {
     if (body is! Map) throw _invalid;
-    final rem = site == MangaSite.remanga;
-    final rows = body[rem ? 'results' : 'data'];
-    if (rows is! List || rows.length > 150) throw _invalid;
-    bool more = false, limited = false;
-    String? seed;
-    // Never follow pagination URLs from the response. Each request is built
-    // locally with the same search term, sort order and filters.
-    if (rem) {
-      final next = body['next'];
-      if (next != null) {
-        final link = next is String ? Uri.tryParse(next) : null;
-        if (link == null ||
-            link.path != '/api/v2/search/catalog/' ||
-            link.queryParameters['page'] != '${page + 1}') {
-          throw _invalid;
-        }
-        more = true;
-      }
-    } else {
-      final meta = body['meta'];
-      if (meta is! Map || (meta['current_page'] ?? meta['page']) != page) {
-        throw _invalid;
-      }
-      limited = meta['catalog_limited'] == true;
-      final next = body['links'];
-      more =
-          !limited &&
-          (meta['has_next_page'] ?? (next is Map && next['next'] != null)) ==
-              true;
-      final value = meta['seed'];
-      if (value is String && _validSeed.hasMatch(value)) seed = value;
-    }
-    final items = <String, CatalogTitle>{};
-    var denied = 0;
-    for (final row in rows.whereType<Map>()) {
-      if (row['is_forbidden'] == true) {
-        denied++;
-        continue;
-      }
-      final title = CatalogTitle.parse(site, row);
-      if (title != null) items[title.key] = title;
-    }
-    if (items.isEmpty && rows.length > denied) throw _invalid;
+    return site._provider.readPage(page, body);
+  }
+
+  CatalogPage filtered(CatalogFilter filter) {
+    if (filter.count == 0) return this;
     return CatalogPage(
-      items.values.toList(),
-      more: more && rows.isNotEmpty,
+      titles.where(filter.accepts).toList(),
+      more: more,
       limited: limited,
       seed: seed,
     );
@@ -353,5 +208,5 @@ class MangaApi {
     query.site,
     page,
     await _load(query.site, query.url(page, seed: seed)),
-  );
+  ).filtered(query.filter);
 }

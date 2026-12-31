@@ -75,7 +75,12 @@ void main() {
       expect(find.text('Том 1 · Глава 1'), findsOneWidget);
       tester.view.physicalSize = const Size(820, 1180);
       await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Открыть на сайте'));
+      await tester.pumpAndSettle();
+      expect(find.text('Страница произведения'), findsOneWidget);
       expect(find.text('Главы на MangaLib'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Показать списком'));

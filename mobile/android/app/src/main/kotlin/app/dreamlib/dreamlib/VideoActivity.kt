@@ -58,7 +58,7 @@ class VideoActivity : Activity(), Player.Listener {
     private var quality = 0
     private var adaptiveHeight = 0
     private var restoreVideoTrack = false
-    private val adaptive get() = show.origin == VideoOrigin.DREAM_CAST
+    private val adaptive get() = show.origin.adaptive
     private var subtitle: MediaItem.SubtitleConfiguration? = null
     private var locked = false
     private var visible = true
@@ -104,7 +104,7 @@ class VideoActivity : Activity(), Player.Listener {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         immersive()
         val http = DefaultHttpDataSource.Factory()
-            .setUserAgent("DreamLib/0.8.0 (Android)")
+            .setUserAgent("DreamLib/0.9.0 (Android)")
             .setDefaultRequestProperties(mapOf("Referer" to show.origin.referrer))
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(25000)

@@ -11,15 +11,6 @@ import 'title_source.dart';
 
 const _origin = 'https://$dreamCastHost';
 const _invalid = FormatException('Не удалось распознать ответ Dream Cast');
-const dreamDays = [
-  'Понедельник',
-  'Вторник',
-  'Среда',
-  'Четверг',
-  'Пятница',
-  'Суббота',
-  'Воскресенье',
-];
 
 class DreamPage {
   final List<AnimeSummary> items;
@@ -163,7 +154,7 @@ class DreamCast {
           'Accept': form == null ? 'text/html' : 'application/json',
           'Accept-Language': 'ru,en;q=0.5',
           'User-Agent':
-              'DreamLib/0.8.0 (Android; +https://github.com/Hembrix/DreamLib)',
+              'DreamLib/0.9.0 (Android; +https://github.com/Hembrix/DreamLib)',
           if (form != null) ...{
             'X-Requested-With': 'XMLHttpRequest',
             'Origin': _origin,
@@ -221,7 +212,7 @@ class DreamCast {
     int day = 0;
     for (final element in doc.querySelectorAll('.timetable h4, .poster')) {
       if (element.localName == 'h4') {
-        day = dreamDays.indexOf(_text(element.text)) + 1;
+        day = animeWeekdays.indexOf(_text(element.text)) + 1;
         if (day > 0) days.putIfAbsent(day, () => {});
         continue;
       }

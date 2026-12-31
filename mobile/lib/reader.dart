@@ -148,6 +148,11 @@ class _ReaderState extends State<Reader> with SingleTickerProviderStateMixin {
 
   void save() {
     timer?.cancel();
+    // Opening just the downloaded prefix must not move a later bookmark back.
+    if (widget.transfer?.prefix == true &&
+        (widget.history.positions[widget.id] ?? 0) >= count) {
+      return;
+    }
     widget.history.save(widget.id, position);
   }
 

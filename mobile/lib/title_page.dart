@@ -4,7 +4,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'shelf.dart';
+import 'discovery.dart';
 import 'title_source.dart';
+import 'title_header.dart';
 import 'chapter_list.dart';
 import 'library.dart';
 import 'manga_catalog.dart';
@@ -72,7 +74,7 @@ class TitlePage extends StatefulWidget {
 }
 
 class _TitlePageState extends State<TitlePage> {
-  bool busy = false, expanded = false;
+  bool busy = false;
   bool saving = false, previewError = false;
   Item? draft;
   Future<void>? pending;
@@ -248,48 +250,43 @@ class _TitlePageState extends State<TitlePage> {
     }
   }
 
-  Future<void> read(Item item, [Uri? uri]) async {
+  Future<void> read(Item item, {Uri? uri, ReadingPoint? resume}) async {
     final book = draft == null ? item : await savePreview();
     if (book == null || !mounted) return;
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            ChapterList(book, widget.shelf, widget.history, requested: uri),
+        builder: (_) => ChapterList(
+          book,
+          widget.shelf,
+          widget.history,
+          requested: uri,
+          resume: resume?.key,
+          initialBranch: resume?.branch,
+        ),
       ),
     );
   }
 
-  Widget heading(Item item, {required bool wide}) {
+  Widget heading(Item item) {
     final info = item.info;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          item.title,
-          style: TextStyle(
-            fontSize: wide ? 34 : 23,
-            height: 1.13,
-            letterSpacing: -.55,
-            fontWeight: FontWeight.w800,
-            color: _white,
-          ),
-        ),
         if (info != null && info.name != item.title) ...[
-          const SizedBox(height: 7),
           Text(
             info.name,
             style: const TextStyle(color: muted, fontSize: 14, height: 1.35),
           ),
+          const SizedBox(height: 8),
         ],
         if (widget.preview?.summary.isNotEmpty == true) ...[
-          const SizedBox(height: 10),
           Text(
             widget.preview!.summary,
             style: const TextStyle(color: muted, height: 1.45),
           ),
+          const SizedBox(height: 10),
         ],
-        const SizedBox(height: 16),
         if (draft != null)
           OutlinedButton.icon(
             onPressed: saving
@@ -342,89 +339,85 @@ class _TitlePageState extends State<TitlePage> {
     );
   }
 
-  Widget actions(Item item, TitleSource source) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        FilledButton.icon(
-          style: FilledButton.styleFrom(
-            backgroundColor: accent,
-            foregroundColor: ink,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(18),
+  Widget actions(Item item) {
+    final point = draft == null && item.status != 'Прочитано'
+        ? widget.history.resumeFor(item.id)
+        : null;
+    final primary = TitleAction(
+      onPressed: saving ? null : () => read(item, resume: point),
+      icon: point == null ? Icons.menu_book_rounded : Icons.play_arrow_rounded,
+      label: point == null ? 'Читать главы' : 'Продолжить чтение',
+      position: point?.label,
+    );
+    if (point == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          primary,
+          if (draft != null) ...[
+            const SizedBox(height: 8),
+            const Text(
+              'При открытии глав книга сохранится в библиотеке.',
+              style: TextStyle(color: muted, fontSize: 12),
+              textAlign: TextAlign.center,
             ),
-          ),
-          onPressed: saving ? null : () => read(item),
-          icon: const Icon(Icons.menu_book_rounded, size: 21),
-          label: const Text(
-            'Читать главы',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-          ),
-        ),
-        if (draft != null) ...[
-          const SizedBox(height: 8),
-          const Text(
-            'При открытии глав книга сохранится в библиотеке.',
-            style: TextStyle(color: muted, fontSize: 12),
-            textAlign: TextAlign.center,
-          ),
+          ],
         ],
-        TextButton.icon(
-          style: TextButton.styleFrom(foregroundColor: muted),
-          onPressed: () => open(source.contents),
-          icon: const Icon(Icons.open_in_new_rounded, size: 16),
-          label: Text('Главы на ${source.site}'),
-        ),
-      ],
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, box) {
+        final scaler = MediaQuery.textScalerOf(context);
+        if (box.maxWidth < scaler.scale(318)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              primary,
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () => read(item),
+                icon: const Icon(Icons.format_list_bulleted_rounded, size: 20),
+                label: const Text('Читать главы', textAlign: TextAlign.center),
+              ),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: primary),
+            const SizedBox(width: 10),
+            FilledButton.tonal(
+              style: FilledButton.styleFrom(
+                backgroundColor: softPanel,
+                foregroundColor: accent,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                minimumSize: const Size(0, 64),
+              ),
+              onPressed: () => read(item),
+              child: const Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.format_list_bulleted_rounded, size: 21),
+                  SizedBox(height: 4),
+                  Text('Читать главы', style: TextStyle(fontSize: 12)),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
-  Widget header(Item item, TitleSource source, double width) {
-    final wide = width >= 580;
-    final stacked =
-        width < 288 ||
-        (!wide && MediaQuery.textScalerOf(context).scale(23) > 30);
-    final cover = Hero(
-      tag: 'cover/${item.id}',
-      child: SizedBox(
-        width: stacked
-            ? 150
-            : wide
-            ? 222
-            : (width * .43).clamp(124, 182).toDouble(),
-        child: AspectRatio(aspectRatio: .7, child: BookCover(item)),
-      ),
-    );
-    final details = heading(item, wide: wide);
-    final controls = actions(item, source);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (stacked) ...[
-          Center(child: cover),
-          const SizedBox(height: 20),
-          details,
-        ] else
-          Row(
-            children: [
-              cover,
-              SizedBox(width: wide ? 32 : 18),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    details,
-                    if (wide) ...[const SizedBox(height: 24), controls],
-                  ],
-                ),
-              ),
-            ],
-          ),
-        if (!wide) ...[const SizedBox(height: 20), controls],
-      ],
-    );
-  }
+  Widget header(Item item) => TitleHeader(
+    title: item.title,
+    cover: Hero(tag: 'cover/${item.id}', child: BookCover(item)),
+    details: heading(item),
+    actions: actions(item),
+  );
 
   Widget tags(List<String> labels, bool wide) {
     final limit = wide ? 7 : 4;
@@ -471,66 +464,18 @@ class _TitlePageState extends State<TitlePage> {
     );
   }
 
-  Widget description(String value) {
-    const style = TextStyle(
-      fontSize: 15,
-      height: 1.54,
-      color: Color(0xffd2d1db),
-    );
-    return LayoutBuilder(
-      builder: (context, box) {
-        final painter = TextPainter(
-          text: TextSpan(
-            text: value,
-            style: DefaultTextStyle.of(context).style.merge(style),
-          ),
-          textScaler: MediaQuery.textScalerOf(context),
-          textDirection: Directionality.of(context),
-          maxLines: 5,
-        )..layout(maxWidth: box.maxWidth);
-        final more = painter.didExceedMaxLines;
-        painter.dispose();
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('О произведении', style: _section),
-            const SizedBox(height: 10),
-            MotionSize(
-              duration: motion(context),
-              alignment: Alignment.topLeft,
-              curve: Curves.easeOutCubic,
-              child: Text(
-                value,
-                style: style,
-                maxLines: expanded ? null : 5,
-                overflow: expanded
-                    ? TextOverflow.visible
-                    : TextOverflow.ellipsis,
-              ),
-            ),
-            if (more)
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  foregroundColor: accent,
-                  padding: EdgeInsets.zero,
-                ),
-                onPressed: () => setState(() => expanded = !expanded),
-                icon: AnimatedRotation(
-                  turns: expanded ? .5 : 0,
-                  duration: motion(context),
-                  child: const Icon(Icons.expand_more_rounded),
-                ),
-                label: Text(expanded ? 'Свернуть' : 'Полное описание'),
-              ),
-          ],
-        );
-      },
-    );
-  }
+  Widget description(String value) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      const Text('О произведении', style: _section),
+      const SizedBox(height: 10),
+      TitleDescription(value),
+    ],
+  );
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.shelf,
+    listenable: Listenable.merge([widget.shelf, widget.history]),
     builder: (context, _) {
       final item =
           widget.shelf.items.where((i) => i.id == widget.id).firstOrNull ??
@@ -562,15 +507,35 @@ class _TitlePageState extends State<TitlePage> {
           backgroundColor: background,
           foregroundColor: _white,
           surfaceTintColor: Colors.transparent,
-          title: Text(
-            source.site,
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+          titleSpacing: 4,
+          title: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              source.site,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
           ),
           actions: [
-            IconButton(
-              tooltip: 'Открыть страницу произведения',
+            TitleLookup.action(
+              context,
+              source.provider,
+              item.info?.name ?? item.title,
+            ),
+            PopupMenuButton<Uri>(
+              tooltip: 'Открыть на сайте',
               icon: const Icon(Icons.language_rounded),
-              onPressed: () => open(source.page),
+              onSelected: open,
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: source.page,
+                  child: const Text('Страница произведения'),
+                ),
+                PopupMenuItem(
+                  value: source.contents,
+                  child: Text('Главы на ${source.site}'),
+                ),
+              ],
             ),
             IconButton(
               tooltip: 'Обновить карточку',
@@ -603,7 +568,7 @@ class _TitlePageState extends State<TitlePage> {
                   return ListView(
                     padding: EdgeInsets.fromLTRB(padding, 16, padding, 44),
                     children: [
-                      header(item, source, box.maxWidth - padding * 2),
+                      header(item),
                       const SizedBox(height: 16),
                       if (previewError && draft != null)
                         const Padding(
@@ -689,7 +654,7 @@ class _TitlePageState extends State<TitlePage> {
                                 ),
                                 onPressed: () => open(uri),
                               ),
-                              onTap: () => read(item, uri),
+                              onTap: () => read(item, uri: uri),
                             ),
                           ),
                       ],

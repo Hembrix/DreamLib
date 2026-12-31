@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import 'manga_catalog.dart';
 
-/// The two catalogs have different filter IDs and independent scroll positions.
+/// A separate filter, result set and scroll position for each visited site.
 class CatalogFeed {
   CatalogFilter filter = const CatalogFilter();
   final titles = <CatalogTitle>[];
@@ -31,7 +31,7 @@ class CatalogFeed {
 class CatalogSession extends ChangeNotifier {
   final MangaApi api;
   final covers = CatalogCovers();
-  final _feeds = {for (final site in MangaSite.values) site: CatalogFeed()};
+  final _feeds = <MangaSite, CatalogFeed>{};
   final _options = <MangaSite, Future<CatalogOptions>>{};
   bool _closed = false;
   Timer? _timer;
@@ -40,7 +40,7 @@ class CatalogSession extends ChangeNotifier {
   MangaOrder order = MangaOrder.popular;
   CatalogSession({this.api = const MangaApi(), this.site = MangaSite.remanga});
 
-  CatalogFeed get feed => _feeds[site]!;
+  CatalogFeed get feed => _feeds.putIfAbsent(site, CatalogFeed.new);
   bool get waiting => _timer?.isActive ?? false;
   bool get filtered => feed.filter.count > 0;
   CatalogQuery get current =>
@@ -145,7 +145,9 @@ class CatalogSession extends ChangeNotifier {
       );
       if (stale()) return;
       final seen = first ? <String>{} : target.titles.map((e) => e.key).toSet();
-      final extra = result.titles.where((e) => seen.add(e.key)).toList();
+      final extra = result.titles
+          .where((e) => e.source.provider == query.site && seen.add(e.key))
+          .toList();
       if (first) target.titles.clear();
       target.titles.addAll(extra);
       target.page = number;

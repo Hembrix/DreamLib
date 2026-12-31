@@ -69,6 +69,17 @@ class _Api extends MangaApi {
   );
 }
 
+class _MoreGenres extends _Api {
+  @override
+  Future<CatalogOptions> options(MangaSite site) async {
+    final data = await super.options(site);
+    return CatalogOptions(data.types, data.statuses, [
+      ...data.genres,
+      for (int i = 20; i < 40; i++) (id: i, label: 'Жанр $i'),
+    ]);
+  }
+}
+
 Future<Shelf> _open(
   WidgetTester t,
   _Api api,
@@ -118,6 +129,33 @@ Future<void> _tap(WidgetTester t, Finder target) async {
 }
 
 void main() {
+  testWidgets('Genre search keeps selected filters across different queries', (
+    t,
+  ) async {
+    final api = _MoreGenres();
+    await _open(t, api, const Size(390, 844));
+    await _tap(t, find.byTooltip('Фильтры каталога'));
+    final input = find.byType(TextField).last;
+    await t.ensureVisible(input);
+    await t.enterText(input, 'дРа');
+    await t.pumpAndSettle();
+    await _tap(t, find.text('Драма'));
+    await t.enterText(input, 'нет такого жанра');
+    await t.pumpAndSettle();
+    expect(find.text('Жанр не найден'), findsOneWidget);
+    await t.enterText(input, 'жанр 37');
+    await t.pumpAndSettle();
+    await _tap(t, find.text('Жанр 37'));
+    await _tap(t, find.byTooltip('Очистить поиск жанров'));
+    await _tap(t, find.text('Применить фильтры'));
+    expect(api.queries.last.filter.genres.map((g) => g.id), [9, 37]);
+    await _tap(t, find.byTooltip('Фильтры каталога'));
+    await _tap(t, find.text('Сбросить'));
+    await _tap(t, find.text('Применить фильтры'));
+    expect(api.queries.last.filter.count, 0);
+    await t.pumpWidget(const SizedBox());
+  });
+
   for (final size in [
     const Size(320, 680),
     const Size(390, 844),

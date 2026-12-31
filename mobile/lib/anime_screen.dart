@@ -1,12 +1,19 @@
-import 'dart:typed_data';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'anime_grid.dart';
 import 'anime_library.dart';
+import 'anime_providers.dart';
 import 'anilibria.dart';
-import 'dream_cast.dart';
+import 'browse_controls.dart';
+import 'discovery.dart';
+import 'online.dart' show SourceHttpException;
+import 'saved_catalog.dart';
+import 'source_picker.dart';
 import 'style.dart';
+import 'title_header.dart';
+
+export 'anime_grid.dart' show AnimePoster;
 
 void _message(BuildContext context, String message) {
   ScaffoldMessenger.of(context)
@@ -14,49 +21,45 @@ void _message(BuildContext context, String message) {
     ..showSnackBar(SnackBar(content: Text(message)));
 }
 
-class _Poster extends StatelessWidget {
-  final AnimeSummary info;
-  final Uint8List? bytes;
-  final bool network;
-  const _Poster(this.info, {this.bytes, this.network = true});
-  @override
-  Widget build(BuildContext context) {
-    const placeholder = ColoredBox(
-      color: softPanel,
-      child: Center(child: Icon(Icons.movie_outlined, size: 38, color: accent)),
-    );
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(15),
-      child: bytes != null
-          ? Image.memory(
-              bytes!,
-              fit: BoxFit.cover,
-              alignment: Alignment.topCenter,
-              excludeFromSemantics: true,
-              errorBuilder: (_, _, _) => placeholder,
-            )
-          : !network || info.poster == null
-          ? placeholder
-          : Image.network(
-              info.poster!.toString(),
-              headers: {'Referer': '${info.page.origin}/'},
-              cacheWidth: 340,
-              fit: BoxFit.cover,
-              excludeFromSemantics: true,
-              alignment: Alignment.topCenter,
-              frameBuilder: (_, image, frame, _) =>
-                  frame == null ? placeholder : image,
-              errorBuilder: (_, _, _) => placeholder,
-            ),
-    );
-  }
+/// Only the visible screen owns the text field and its active request.
+/// Completed pages survive switching between the catalog and either shelf.
+class AnimeSession {
+  final _feeds = <AnimeSource, _AnimeFeed>{};
+}
+
+class _AnimeFeed {
+  final String input, term;
+  final List<AnimeSummary> results;
+  final AnimeCatalogPage? page;
+  final AnimeSchedule? schedule;
+  final int weekday;
+  const _AnimeFeed(
+    this.input,
+    this.term,
+    this.results,
+    this.page,
+    this.schedule,
+    this.weekday,
+  );
 }
 
 class AnimeScreen extends StatefulWidget {
   final AnimeLibrary library;
-  final Widget header;
+  final Widget Function(String) tabs;
+  final SourcePreferences preferences;
+  final VoidCallback? paste, openSite;
   final AnimeLink? initial;
-  const AnimeScreen(this.library, this.header, {this.initial, super.key});
+  final AnimeSession? session;
+  const AnimeScreen(
+    this.library,
+    this.tabs, {
+    required this.preferences,
+    this.paste,
+    this.openSite,
+    this.initial,
+    this.session,
+    super.key,
+  });
 
   @override
   State<AnimeScreen> createState() => _AnimeScreenState();
@@ -65,104 +68,130 @@ class AnimeScreen extends StatefulWidget {
 class _AnimeScreenState extends State<AnimeScreen> {
   final search = TextEditingController();
   AnimeLibrary get library => widget.library;
-  AnimeSource get source => library.source;
-  bool get dream => source == AnimeSource.dreamCast;
+  late final session = widget.session ?? AnimeSession();
+  late AnimeSource source = widget.initial?.source ?? library.source;
+  AnimeProvider get provider => library.providers[source];
   List<AnimeSummary>? results;
-  String? failure, term;
+  String? failure, retryQuery;
+  String term = '';
   int operation = 0;
-  bool busy = false, refreshing = false;
-  DreamPage? page;
-  Map<int, List<AnimeSummary>>? schedule;
+  bool busy = false;
+  AnimeCatalogPage? page;
+  AnimeSchedule? schedule;
   int weekday = DateTime.now().weekday;
 
   @override
   void initState() {
     super.initState();
-    load();
-    if (widget.initial != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) browse(widget.initial!.page.toString());
-      });
-    }
+    if (widget.initial == null && restore()) return;
+    final start = widget.initial?.page.toString() ?? '';
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && operation == 0) browse(start);
+    });
   }
 
-  Future<void> load() async {
-    try {
-      await library.reload();
-    } catch (_) {
-      if (mounted) setState(() => failure = 'Не удалось открыть список аниме');
-    }
+  bool restore({String? query}) {
+    final feed = session._feeds[source];
+    if (feed == null || query != null && feed.term != query) return false;
+    search.text = query ?? feed.input;
+    term = feed.term;
+    results = feed.results;
+    page = feed.page;
+    schedule = feed.schedule;
+    weekday = feed.weekday;
+    return true;
+  }
+
+  void remember() {
+    if (results == null) return;
+    session._feeds[source] = _AnimeFeed(
+      search.text.contains('://') ? term : search.text,
+      term,
+      results!,
+      page,
+      schedule,
+      weekday,
+    );
   }
 
   @override
   void dispose() {
+    remember();
     search.dispose();
     super.dispose();
   }
 
   void clear() {
-    operation++;
     search.clear();
-    FocusScope.of(context).unfocus();
-    setState(() {
-      results = null;
-      busy = false;
-      failure = null;
-      term = null;
-      page = null;
-      schedule = null;
-    });
+    browse('');
+  }
+
+  void changeSource(AnimeSource selected) {
+    remember();
+    source = selected;
+    library.source = selected;
+    widget.preferences.settings?.setString('catalog.anime', selected.id);
+    operation++;
+    busy = false;
+    failure = null;
+    results = null;
+    term = '';
+    page = null;
+    schedule = null;
   }
 
   void choose(AnimeSource selected) {
     if (source == selected) return;
     final text = search.text.trim();
-    final preserve = !text.contains('://');
-    clear();
+    final preserve = !text.contains('://') && text.isNotEmpty;
+    FocusScope.of(context).unfocus();
     setState(() {
-      library.source = selected;
-      if (preserve) search.text = text;
+      changeSource(selected);
+      if (!restore(query: preserve ? text : null)) {
+        search.text = preserve ? text : '';
+      }
     });
-    browse();
+    if (results == null) browse();
   }
 
   Future<void> browse([String? direct]) async {
     final query = direct ?? search.text.trim();
-    final request = ++operation;
     final isLink = query.contains('://');
     final link = isLink ? AnimeLink.match(Uri.tryParse(query)) : null;
     FocusScope.of(context).unfocus();
-    if (isLink && link == null) {
+    if (link == null && (isLink || query.length > 150)) {
+      operation++;
       setState(() {
         busy = false;
-        failure = 'Вставьте ссылку на релиз Dream Cast или AniLibria';
-      });
-      return;
-    }
-    if (query.length > 150 && link == null) {
-      setState(() {
-        busy = false;
-        failure = 'Сократите запрос до 150 символов';
+        retryQuery = null;
+        failure = isLink
+            ? 'Вставьте ссылку на релиз с поддерживаемого сайта'
+            : 'Сократите запрос до 150 символов';
       });
       return;
     }
     setState(() {
+      if (link != null && link.catalog && link.source != source) {
+        changeSource(link.source);
+      }
       busy = true;
       failure = null;
+      retryQuery = query;
       if (link == null || link.catalog) {
         if (link != null) search.clear();
-        term = link == null ? query : '';
-        results = null;
-        page = null;
-        schedule = null;
-      }
-      if (link != null && (results == null || link.catalog)) {
-        library.source = link.source;
+        final next = link == null ? query : '';
+        if (next != term || (link?.schedule == true) != (schedule != null)) {
+          results = null;
+          page = null;
+          schedule = null;
+        }
+        term = next;
       }
     });
+    final request = ++operation;
     try {
       if (link?.schedule == true) {
-        final days = await library.dream.schedule();
+        final days = await library.providers.schedule(source);
         if (!mounted || operation != request) return;
         setState(() {
           schedule = days;
@@ -176,7 +205,10 @@ class _AnimeScreenState extends State<AnimeScreen> {
           await library.save(data, refresh: true);
           if (!mounted || operation != request) return;
         }
-        setState(() => busy = false);
+        setState(() {
+          if (search.text.trim() == query) search.text = term;
+          busy = false;
+        });
         await Navigator.push(
           context,
           MaterialPageRoute(
@@ -187,23 +219,29 @@ class _AnimeScreenState extends State<AnimeScreen> {
             ),
           ),
         );
-      } else if (dream) {
-        final first = await library.dream.search(term!);
-        if (mounted && operation == request) {
-          setState(() {
-            page = first;
-            results = first.items;
-          });
+        if (mounted && operation == request && results == null) {
+          await browse(term);
         }
       } else {
-        final list = await library.api.search(query);
-        if (mounted && operation == request) setState(() => results = list);
+        final first = await library.providers.search(source, term, 1);
+        if (!mounted || operation != request) return;
+        setState(() {
+          page = first;
+          results = first.items;
+        });
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted && operation == request) {
+        final site = (link?.source ?? source).label;
+        final code = error is SourceHttpException
+            ? ' (HTTP ${error.status})'
+            : '';
+        final retained = results != null && (link == null || link.catalog);
         setState(
-          () => failure =
-              'Не удалось получить данные ${(link?.source ?? source).label}. Проверьте сеть и повторите.',
+          () => failure = [
+            '$site не вернул данные$code.',
+            if (retained) 'Показан предыдущий список.',
+          ].join(' '),
         );
       }
     } finally {
@@ -219,14 +257,14 @@ class _AnimeScreenState extends State<AnimeScreen> {
       failure = null;
     });
     try {
-      final next = await library.dream.search(term!, page: page!.page + 1);
+      final next = await library.providers.search(source, term, page!.page + 1);
       if (!mounted || operation != request) return;
       final rows = {for (final item in results!) item.key: item};
       for (final item in next.items) {
         rows[item.key] = item;
       }
       setState(() {
-        page = next;
+        page = rows.length > results!.length ? next : null;
         results = rows.values.toList();
       });
     } catch (_) {
@@ -238,49 +276,11 @@ class _AnimeScreenState extends State<AnimeScreen> {
     }
   }
 
-  void openSchedule() => browse('https://dreamerscast.com/home/schedule');
-
-  Future<void> refreshSaved() async {
-    if (refreshing || busy) return;
-    if (results != null) {
-      await browse(
-        schedule == null ? term : 'https://dreamerscast.com/home/schedule',
-      );
-      return;
-    }
-    setState(() => refreshing = true);
-    var errors = 0;
-    for (final item in library.items.values.toList()) {
-      if (!mounted) break;
-      try {
-        final latest = await library.refresh(item.release.info);
-        await library.save(latest, refresh: true);
-      } catch (_) {
-        errors++;
-      }
-    }
-    if (!mounted) return;
-    setState(() => refreshing = false);
-    if (errors > 0) _message(context, 'Не удалось обновить релизов: $errors');
-  }
-
-  void open(AnimeSummary info) {
-    final item = library.items[info.key];
-    if (item != null && results == null) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => AnimeDetail(library, item.release, cached: true),
-        ),
-      );
-    } else {
-      browse(info.page.toString());
-    }
-  }
+  void openSchedule() => browse(provider.schedulePage!.toString());
 
   String get heading {
-    if (schedule != null) return dreamDays[weekday - 1];
-    if (term == '') return dream ? 'Каталог Dream Cast' : 'Новинки AniLibria';
+    if (schedule != null) return animeWeekdays[weekday - 1];
+    if (term.isEmpty) return provider.heading;
     return 'Результаты  ·  ${page?.total ?? results!.length}';
   }
 
@@ -306,7 +306,7 @@ class _AnimeScreenState extends State<AnimeScreen> {
                 selected: weekday == i + 1,
                 button: true,
                 child: Tooltip(
-                  message: dreamDays[i],
+                  message: animeWeekdays[i],
                   child: InkWell(
                     onTap: !schedule!.containsKey(i + 1)
                         ? null
@@ -348,188 +348,42 @@ class _AnimeScreenState extends State<AnimeScreen> {
       ),
     ),
   );
-  Widget poster(AnimeSummary info, int index) {
-    final item = library.items[info.key];
-    final data = item?.release;
-    final seen = data == null ? 0 : library.watched(data);
-    final fresh = library.subscriptions[info.key]?.fresh.length ?? 0;
-    return Reveal(
-      order: index < 5 ? index : 0,
-      key: ValueKey(info.key),
-      child: InkWell(
-        borderRadius: radius,
-        onTap: busy ? null : () => open(info),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            AspectRatio(
-              aspectRatio: .71,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  _Poster(info, bytes: item?.cover, network: results != null),
-                  if (fresh > 0)
-                    Positioned(
-                      top: 8,
-                      right: 8,
-                      child: Badge(
-                        backgroundColor: accent,
-                        textColor: ink,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        label: Text('+$fresh'),
-                      ),
-                    ),
-                  if (data != null || info.published != null)
-                    Positioned(
-                      left: 8,
-                      right: 8,
-                      bottom: 8,
-                      child: Align(
-                        alignment: Alignment.bottomLeft,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: const Color(0xeb17181f),
-                              borderRadius: BorderRadius.circular(9),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 9,
-                                vertical: 5,
-                              ),
-                              child: Text(
-                                data != null
-                                    ? '$seen / ${data.episodes.length}'
-                                    : '${info.published}${info.planned == null ? " сер." : " из ${info.planned}"}',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            Tooltip(
-              message: info.title,
-              excludeFromSemantics: true,
-              child: Text(
-                info.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontWeight: FontWeight.w700,
-                  height: 1.23,
-                  fontSize: 15,
-                ),
-              ),
-            ),
-            const SizedBox(height: 5),
-            Text(
-              results == null
-                  ? '${info.source.label}${data != null && library.caughtUp(data)
-                        ? " · Ждём"
-                        : info.year.isNotEmpty
-                        ? " · ${info.year}"
-                        : ""}'
-                  : info.subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: muted, fontSize: 12),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 
-  Widget continueWatching(SavedAnime item) {
-    final data = item.release;
-    final episode = library.resume(data);
-    if (episode == null) return const SizedBox.shrink();
-    final progress = library.position(data.info.key, episode.id);
-    return Padding(
-      padding: const EdgeInsets.only(top: 18),
-      child: Material(
-        color: const Color(0xff242033),
-        borderRadius: radius,
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (_) => AnimeDetail(
-                library,
-                data,
-                cached: true,
-                selected: episode.id,
-                playOnOpen: true,
+  Widget tools() {
+    final byTitle = search.text.trim().isNotEmpty;
+    final calendar = schedule != null;
+    final showOverview = !byTitle && !calendar && term.isEmpty;
+    final primary = showOverview
+        ? Text(
+            provider.heading,
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+          )
+        : TextButton.icon(
+            onPressed: busy ? null : () => browse(),
+            icon: Icon(
+              byTitle ? Icons.search_rounded : Icons.explore_outlined,
+              size: 18,
+            ),
+            label: Text(byTitle ? 'Найти' : provider.action),
+          );
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 54),
+      child: Row(
+        children: [
+          Expanded(
+            child: Align(alignment: Alignment.centerLeft, child: primary),
+          ),
+          if (provider.schedule != null)
+            TextButton.icon(
+              onPressed: busy ? null : openSchedule,
+              icon: const Icon(Icons.calendar_today_outlined, size: 18),
+              label: const Text('Расписание'),
+              style: TextButton.styleFrom(
+                foregroundColor: calendar ? accent : muted,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
               ),
             ),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 68,
-                  height: 95,
-                  child: _Poster(data.info, bytes: item.cover, network: false),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Продолжить просмотр',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: accent,
-                        ),
-                      ),
-                      const SizedBox(height: 5),
-                      Text(
-                        data.info.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 16,
-                          height: 1.2,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '${episode.label}${progress == null ? "" : " · ${videoTime(progress.position ~/ 1000)}"}',
-                        style: const TextStyle(fontSize: 12, color: muted),
-                      ),
-                      if (progress != null) ...[
-                        const SizedBox(height: 8),
-                        AnimatedMeter(progress.fraction),
-                      ],
-                    ],
-                  ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.only(left: 8),
-                  child: Icon(
-                    Icons.play_circle_fill_rounded,
-                    color: accent,
-                    size: 42,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
+        ],
       ),
     );
   }
@@ -538,250 +392,147 @@ class _AnimeScreenState extends State<AnimeScreen> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: library,
     builder: (context, _) {
-      final items = library.items.values.toList()
-        ..sort((a, b) {
-          final compare = library
-              .lastTime(b.release)
-              .compareTo(library.lastTime(a.release));
-          return compare != 0 ? compare : b.added.compareTo(a.added);
-        });
-      final recent = items
-          .where(
-            (s) =>
-                library.last(s.release) != null &&
-                library.resume(s.release) != null,
-          )
-          .firstOrNull;
-      final cards = results ?? [for (final item in items) item.release.info];
-      final browsing = results != null || term != null;
-      final calendar = schedule != null && search.text.trim().isEmpty;
-      final alternate = FilledButton.styleFrom(
-        backgroundColor: softPanel,
-        foregroundColor: Colors.white,
-      );
-      return PopScope(
-        canPop: !browsing,
-        onPopInvokedWithResult: (didPop, _) {
-          if (!didPop && browsing) clear();
+      final cards =
+          results ??
+          (failure != null && retryQuery != null
+              ? savedAnime(library, source, term)
+              : const <AnimeSummary>[]);
+      final local = results == null && cards.isNotEmpty;
+      return RefreshIndicator(
+        onRefresh: () async {
+          if (!busy) {
+            await browse(
+              schedule == null ? term : provider.schedulePage.toString(),
+            );
+          }
         },
-        child: RefreshIndicator(
-          onRefresh: refreshSaved,
-          child: CustomScrollView(
-            key: PageStorageKey(
-              results == null
-                  ? 'anime-shelf'
-                  : 'anime-search-${source.name}-${schedule == null ? term : weekday}',
+        child: CustomScrollView(
+          key: PageStorageKey(
+            'anime-search-${source.id}-${schedule == null ? term : weekday}',
+          ),
+          physics: const AlwaysScrollableScrollPhysics(),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  CatalogHeading(
+                    source,
+                    paste: widget.paste,
+                    openSite: widget.openSite,
+                  ),
+                  widget.tabs(search.text),
+                  SourceSearch<AnimeSource>(
+                    sources: AnimeSource.values,
+                    selected: source,
+                    preferences: widget.preferences,
+                    onSelect: choose,
+                    controller: search,
+                    hint: 'Название или ссылка',
+                    onChanged: (_) => setState(() {}),
+                    onSubmitted: (_) => browse(),
+                    onClear: clear,
+                  ),
+                  tools(),
+                  if (busy) const LinearProgressIndicator(),
+                  if (failure != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Column(
+                        children: [
+                          Text(failure!, textAlign: TextAlign.center),
+                          if (retryQuery != null)
+                            TextButton.icon(
+                              onPressed: () => browse(retryQuery),
+                              icon: const Icon(Icons.refresh_rounded),
+                              label: const Text('Повторить'),
+                            ),
+                        ],
+                      ),
+                    ),
+                  if (schedule != null) days(),
+                  if (local)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Text(
+                        'Из библиотеки · ${cards.length}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 17,
+                        ),
+                      ),
+                    ),
+                  if (results != null && (schedule != null || term.isNotEmpty))
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6, bottom: 12),
+                      child: Text(
+                        heading,
+                        style: const TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  if (results != null && cards.isEmpty && !busy)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 24),
+                      child: Text(
+                        schedule != null
+                            ? 'В расписании на этот день пусто'
+                            : 'Ничего не найдено',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: muted),
+                      ),
+                    ),
+                ],
+              ),
             ),
-            physics: const AlwaysScrollableScrollPhysics(),
-            slivers: [
+            if (cards.isNotEmpty)
+              AnimeGrid(
+                library,
+                cards,
+                online: !local,
+                open: busy
+                    ? null
+                    : (info) {
+                        final saved = library.items[info.key];
+                        if (failure != null && saved != null) {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => AnimeDetail(
+                                library,
+                                saved.release,
+                                cached: true,
+                              ),
+                            ),
+                          );
+                          return;
+                        }
+                        browse(info.page.toString());
+                      },
+              ),
+            if (page?.hasMore == true)
               SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(child: widget.header),
-                        if (browsing)
-                          TextButton(
-                            onPressed: clear,
-                            child: const Text('Мои аниме'),
-                          ),
-                      ],
-                    ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      children: [
-                        for (final provider in AnimeSource.values)
-                          ChoiceChip(
-                            label: Text(provider.label),
-                            selected: provider == source,
-                            onSelected: (_) => choose(provider),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: search,
-                      textInputAction: TextInputAction.search,
-                      onSubmitted: (_) => browse(),
-                      onChanged: (_) => setState(() {}),
-                      decoration: InputDecoration(
-                        hintText: 'Название или ссылка',
-                        hintStyle: const TextStyle(fontSize: 14, color: muted),
-                        prefixIcon: const Icon(Icons.search_rounded),
-                        suffixIcon: search.text.isEmpty
-                            ? null
-                            : IconButton(
-                                tooltip: 'Очистить поиск',
-                                onPressed: clear,
-                                icon: const Icon(Icons.close_rounded),
-                              ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.icon(
-                          onPressed: busy ? null : () => browse(),
-                          style: calendar ? alternate : null,
-                          icon: Icon(
-                            search.text.trim().isEmpty
-                                ? Icons.explore_outlined
-                                : Icons.search_rounded,
-                            size: 19,
-                          ),
-                          label: Text(
-                            search.text.trim().isEmpty
-                                ? dream
-                                      ? 'Каталог'
-                                      : 'Новые серии'
-                                : 'Найти',
-                          ),
-                        ),
-                        if (dream)
-                          FilledButton.icon(
-                            onPressed: busy ? null : openSchedule,
-                            style: calendar ? null : alternate,
-                            icon: const Icon(
-                              Icons.calendar_today_outlined,
-                              size: 16,
-                            ),
-                            label: const Text('Расписание'),
-                          ),
-                      ],
-                    ),
-                    if (busy ||
-                        refreshing ||
-                        (!library.loaded && failure == null))
-                      const Padding(
-                        padding: EdgeInsets.only(top: 14),
-                        child: LinearProgressIndicator(),
-                      ),
-                    if (failure != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 16),
-                        child: Text(failure!),
-                      ),
-                    if (schedule != null) days(),
-                    if (results == null && recent != null)
-                      continueWatching(recent),
-                    const SizedBox(height: 18),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            results == null
-                                ? 'Мои аниме  ·  ${items.length}'
-                                : heading,
-                            style: const TextStyle(
-                              fontSize: 19,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                        if (results == null && items.isNotEmpty)
-                          IconButton(
-                            onPressed: busy || refreshing ? null : refreshSaved,
-                            tooltip: 'Обновить серии',
-                            icon: const Icon(Icons.refresh_rounded),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    if (cards.isEmpty && !busy && library.loaded)
-                      Material(
-                        color: panel,
-                        borderRadius: radius,
-                        child: Padding(
-                          padding: const EdgeInsets.all(22),
-                          child: Column(
-                            children: [
-                              const Icon(
-                                Icons.live_tv_rounded,
-                                size: 42,
-                                color: accent,
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                results == null
-                                    ? 'Выберите первое аниме'
-                                    : schedule != null
-                                    ? 'В расписании на этот день пусто'
-                                    : 'Ничего не найдено',
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 18,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                results == null
-                                    ? 'Введите название или вставьте ссылку на серию. После первого просмотра аниме появится здесь.'
-                                    : schedule != null
-                                    ? 'Выберите другой день недели.'
-                                    : 'Попробуйте другое название или ссылку на релиз.',
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: muted,
-                                  height: 1.4,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              SliverLayoutBuilder(
-                builder: (context, box) {
-                  final columns = (box.crossAxisExtent / 155).floor().clamp(
-                    2,
-                    5,
-                  );
-                  final width =
-                      (box.crossAxisExtent - (columns - 1) * 14) / columns;
-                  return SliverGrid.builder(
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: columns,
-                      mainAxisSpacing: 16,
-                      crossAxisSpacing: 14,
-                      mainAxisExtent:
-                          width / .71 +
-                          MediaQuery.textScalerOf(context).scale(15) * 4 +
-                          16,
-                    ),
-                    itemCount: cards.length,
-                    itemBuilder: (_, i) => poster(cards[i], i),
-                  );
-                },
-              ),
-              if (page?.hasMore == true)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 10),
-                    child: OutlinedButton.icon(
-                      onPressed: busy ? null : more,
-                      icon: busy
-                          ? const SizedBox.square(
-                              dimension: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.expand_more),
-                      label: Text(
-                        'Показать ещё · ${cards.length} из ${page!.total}',
-                      ),
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: OutlinedButton.icon(
+                    onPressed: busy ? null : more,
+                    icon: busy
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.expand_more),
+                    label: Text(
+                      'Показать ещё · ${cards.length} из ${page!.total}',
                     ),
                   ),
                 ),
-              const SliverToBoxAdapter(child: SizedBox(height: 24)),
-            ],
-          ),
+              ),
+
+            const SliverToBoxAdapter(child: SizedBox(height: 24)),
+          ],
         ),
       );
     },
@@ -814,7 +565,7 @@ class _AnimeDetailState extends State<AnimeDetail> {
   String get site => data.info.source.label;
   bool get saved => library.items.containsKey(id);
   bool get following => library.subscriptions.containsKey(id);
-  bool busy = false, inPlayer = false, expanded = false, reverse = false;
+  bool busy = false, inPlayer = false, reverse = false, hideWatched = false;
   bool get stale =>
       checked == null ||
       DateTime.now().difference(checked!) > const Duration(minutes: 10);
@@ -916,7 +667,7 @@ class _AnimeDetailState extends State<AnimeDetail> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Убрать из «Моих аниме»?'),
+        title: const Text('Убрать аниме из библиотеки?'),
         content: Text(
           'Список серий и обложка будут удалены. ${following ? "Подписка на новые серии отключится. " : ""}История просмотра сохранится.',
         ),
@@ -999,107 +750,67 @@ class _AnimeDetailState extends State<AnimeDetail> {
         : at.finished
         ? 'Заново'
         : 'Продолжить';
-    return FilledButton.icon(
+    return TitleAction(
       onPressed: busy ? null : () => play(episode),
-      icon: const Icon(Icons.play_arrow_rounded),
-      label: Text(
-        '$label · Серия ${episode.number}',
-        textAlign: TextAlign.center,
-      ),
+      icon: Icons.play_arrow_rounded,
+      label: '$label · Серия ${episode.number}',
+      position: at == null || at.finished
+          ? null
+          : [
+              videoTime(at.position ~/ 1000),
+              if (at.length > 0) videoTime(at.length ~/ 1000),
+            ].join(' из '),
     );
   }
 
-  Widget header(BuildContext context, double width) {
+  Widget header() {
     final info = data.info;
-    final wide = width >= 580;
-    final posterWidth = wide ? 174.0 : (width * .34).clamp(84.0, 126.0);
-    final titleStyle = Theme.of(context).textTheme.titleLarge!.copyWith(
-      fontSize: wide ? 28 : 20,
-      height: 1.16,
-      fontWeight: FontWeight.w800,
-      letterSpacing: -.45,
-    );
-    // Measure with the current accessibility settings. A long release name gets
-    // the whole width instead of a narrow, truncated column beside the poster.
-    final measure = TextPainter(
-      text: TextSpan(text: info.title, style: titleStyle),
-      maxLines: 4,
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
-    )..layout(maxWidth: (width - posterWidth - 16).clamp(1.0, double.infinity));
-    final above = measure.didExceedMaxLines;
-    measure.dispose();
-    final title = Text(info.title, style: titleStyle);
-    final details = [
+    final credits = [
       if (data.studio.isNotEmpty) data.studio,
       ...data.genres,
     ].join(' · ');
-    final credits = Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: Text(
-        details,
-        style: const TextStyle(color: muted, fontSize: 13, height: 1.45),
+    return TitleHeader(
+      title: info.title,
+      cover: AnimePoster(
+        info,
+        bytes: library.items[id]?.cover,
+        network: checked != null,
       ),
-    );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (above) ...[title, const SizedBox(height: 14)],
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: posterWidth,
-              height: posterWidth / .71,
-              child: _Poster(
-                info,
-                bytes: library.items[id]?.cover,
-                network: checked != null,
+      details: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (info.english.isNotEmpty && info.english != info.title) ...[
+            Text(
+              info.english,
+              style: const TextStyle(color: muted, fontSize: 13, height: 1.36),
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (info.subtitle.isNotEmpty) ...[
+            Text(
+              info.subtitle,
+              style: const TextStyle(
+                color: accent,
+                fontWeight: FontWeight.w600,
+                fontSize: 13,
               ),
             ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (!above) title,
-                  if (info.english.isNotEmpty && info.english != info.title)
-                    Padding(
-                      padding: EdgeInsets.only(top: above ? 0 : 6),
-                      child: Text(
-                        info.english,
-                        style: const TextStyle(
-                          color: muted,
-                          fontSize: 13,
-                          height: 1.36,
-                        ),
-                      ),
-                    ),
-                  if (info.subtitle.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      info.subtitle,
-                      style: const TextStyle(
-                        color: accent,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 6),
-                  Text(
-                    'Вышло серий · ${data.episodes.length}${data.total == null ? "" : " из ${data.total}"}',
-                    style: const TextStyle(color: muted, fontSize: 13),
-                  ),
-                  if ((wide || above) && details.isNotEmpty) credits,
-                  if (wide) ...[const SizedBox(height: 18), action()],
-                ],
-              ),
+            const SizedBox(height: 6),
+          ],
+          Text(
+            'Вышло серий · ${data.episodes.length}${data.total == null ? "" : " из ${data.total}"}',
+            style: const TextStyle(color: muted, fontSize: 13),
+          ),
+          if (credits.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              credits,
+              style: const TextStyle(color: muted, fontSize: 13, height: 1.45),
             ),
           ],
-        ),
-        if (!wide && !above && details.isNotEmpty) credits,
-      ],
+        ],
+      ),
+      actions: action(),
     );
   }
 
@@ -1206,190 +917,247 @@ class _AnimeDetailState extends State<AnimeDetail> {
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: library,
-    builder: (context, _) => Scaffold(
-      appBar: AppBar(
-        titleSpacing: 4,
-        title: FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.centerLeft,
-          child: Text(site),
-        ),
-        actions: [
-          IconButton(
-            onPressed: () => external(data.info.page),
-            tooltip: 'На сайте $site',
-            icon: const Icon(Icons.language_rounded),
+    builder: (context, _) {
+      final episodes = hideWatched
+          ? data.episodes
+                .where((e) => library.position(id, e.id)?.finished != true)
+                .toList()
+          : data.episodes;
+      final canFilter =
+          hideWatched ||
+          data.episodes.any(
+            (e) => library.position(id, e.id)?.finished == true,
+          );
+      return Scaffold(
+        appBar: AppBar(
+          titleSpacing: 4,
+          title: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(site),
           ),
-          IconButton(
-            onPressed: busy ? null : () => guard(refresh),
-            tooltip: 'Обновить серии',
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-          IconButton(
-            onPressed: busy ? null : bookmark,
-            tooltip: saved ? 'Убрать из моих аниме' : 'В мои аниме',
-            icon: AnimatedSwitcher(
-              duration: motion(context),
-              child: Icon(
-                saved ? Icons.bookmark : Icons.bookmark_border_rounded,
-                color: saved ? accent : muted,
-                key: ValueKey(saved),
+          actions: [
+            TitleLookup.action(context, data.info.source, data.info.title),
+            if (MediaQuery.sizeOf(context).width <
+                MediaQuery.textScalerOf(context).scale(362))
+              PopupMenuButton<String>(
+                tooltip: 'Действия с аниме',
+                onSelected: (action) {
+                  if (action == 'refresh') {
+                    guard(refresh);
+                  } else {
+                    external(data.info.page);
+                  }
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem(value: 'site', child: Text('На сайте $site')),
+                  PopupMenuItem(
+                    value: 'refresh',
+                    enabled: !busy,
+                    child: const Text('Обновить серии'),
+                  ),
+                ],
+              )
+            else ...[
+              IconButton(
+                onPressed: () => external(data.info.page),
+                tooltip: 'На сайте $site',
+                icon: const Icon(Icons.language_rounded),
+              ),
+              IconButton(
+                onPressed: busy ? null : () => guard(refresh),
+                tooltip: 'Обновить серии',
+                icon: const Icon(Icons.refresh_rounded),
+              ),
+            ],
+            IconButton(
+              onPressed: busy ? null : bookmark,
+              tooltip: saved ? 'Убрать из библиотеки' : 'В библиотеку',
+              icon: AnimatedSwitcher(
+                duration: motion(context),
+                child: Icon(
+                  saved ? Icons.bookmark : Icons.bookmark_border_rounded,
+                  color: saved ? accent : muted,
+                  key: ValueKey(saved),
+                ),
               ),
             ),
-          ),
-        ],
-        bottom: busy && !inPlayer
-            ? const PreferredSize(
-                preferredSize: Size.fromHeight(3),
-                child: LinearProgressIndicator(minHeight: 3),
-              )
-            : null,
-      ),
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 850),
-            child: CustomScrollView(
-              slivers: [
-                SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 0),
-                  sliver: SliverToBoxAdapter(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Reveal(
-                          child: LayoutBuilder(
-                            builder: (context, box) => Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                header(context, box.maxWidth),
-                                if (box.maxWidth < 580) ...[
-                                  const SizedBox(height: 16),
-                                  action(),
-                                ],
-                              ],
+          ],
+          bottom: busy && !inPlayer
+              ? const PreferredSize(
+                  preferredSize: Size.fromHeight(3),
+                  child: LinearProgressIndicator(minHeight: 3),
+                )
+              : null,
+        ),
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 850),
+              child: CustomScrollView(
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(18, 16, 18, 0),
+                    sliver: SliverToBoxAdapter(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Reveal(child: header()),
+                          if (data.blocked ||
+                              checked != null &&
+                                  data.episodes.isNotEmpty &&
+                                  data.episodes.every((e) => e.streams.isEmpty))
+                            Padding(
+                              padding: const EdgeInsets.only(top: 12),
+                              child: Text(
+                                data.blocked
+                                    ? '$site ограничивает доступ к просмотру этого релиза.'
+                                    : 'Ссылки на видео недоступны. Откройте релиз на сайте $site.',
+                                style: const TextStyle(color: muted),
+                              ),
                             ),
-                          ),
-                        ),
-                        if (data.blocked ||
-                            checked != null &&
-                                data.episodes.isNotEmpty &&
-                                data.episodes.every((e) => e.streams.isEmpty))
-                          Padding(
-                            padding: const EdgeInsets.only(top: 12),
-                            child: Text(
-                              data.blocked
-                                  ? '$site ограничивает доступ к просмотру этого релиза.'
-                                  : 'Ссылки на видео недоступны. Откройте релиз на сайте $site.',
-                              style: const TextStyle(color: muted),
-                            ),
-                          ),
-                        if (data.description.isNotEmpty ||
-                            data.dubbers.isNotEmpty) ...[
-                          const SizedBox(height: 18),
-                          MotionSize(
-                            duration: motion(context),
-                            alignment: Alignment.topLeft,
-                            child: Text(
+                          if (data.description.isNotEmpty ||
+                              data.dubbers.isNotEmpty) ...[
+                            const SizedBox(height: 18),
+                            TitleDescription(
                               [
                                 if (data.description.isNotEmpty)
                                   data.description,
                                 if (data.dubbers.isNotEmpty)
                                   'Озвучили ${data.dubbers}',
                               ].join('\n\n'),
-                              maxLines: expanded ? null : 3,
-                              overflow: expanded
-                                  ? TextOverflow.visible
-                                  : TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: muted,
-                                height: 1.45,
-                              ),
+                              lines: 3,
                             ),
-                          ),
-                          Align(
-                            alignment: Alignment.centerLeft,
-                            child: TextButton.icon(
-                              onPressed: () =>
-                                  setState(() => expanded = !expanded),
-                              label: Text(expanded ? 'Свернуть' : 'Описание'),
-                              icon: AnimatedRotation(
-                                turns: expanded ? .5 : 0,
-                                duration: motion(context),
-                                child: const Icon(Icons.expand_more),
-                              ),
-                            ),
-                          ),
-                        ],
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'Серии  ·  ${data.episodes.length}',
-                                style: const TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                            if (library.watch != null &&
-                                (data.awaitingEpisodes || following))
-                              IconButton(
-                                tooltip: following
-                                    ? 'Не следить за сериями'
-                                    : 'Следить за сериями',
-                                onPressed: busy ? null : follow,
-                                icon: AnimatedSwitcher(
-                                  duration: motion(context),
-                                  child: Icon(
-                                    following
-                                        ? Icons.notifications_active_rounded
-                                        : Icons.notifications_none_rounded,
-                                    key: ValueKey(following),
-                                    color: following ? accent : muted,
+                            const SizedBox(height: 10),
+                          ],
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  hideWatched
+                                      ? 'Осталось · ${episodes.length}'
+                                      : 'Серии  ·  ${episodes.length}',
+                                  style: const TextStyle(
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.bold,
                                   ),
                                 ),
                               ),
-                            IconButton(
+                              if (canFilter)
+                                IconButton(
+                                  tooltip: hideWatched
+                                      ? 'Показать все серии'
+                                      : 'Скрыть просмотренные',
+                                  onPressed: () => setState(
+                                    () => hideWatched = !hideWatched,
+                                  ),
+                                  icon: Icon(
+                                    hideWatched
+                                        ? Icons.visibility_off_rounded
+                                        : Icons.visibility_outlined,
+                                    color: hideWatched ? accent : muted,
+                                  ),
+                                ),
+                              if (library.watch != null &&
+                                  (data.awaitingEpisodes || following))
+                                IconButton(
+                                  tooltip: following
+                                      ? 'Не следить за сериями'
+                                      : 'Следить за сериями',
+                                  onPressed: busy ? null : follow,
+                                  icon: AnimatedSwitcher(
+                                    duration: motion(context),
+                                    child: Icon(
+                                      following
+                                          ? Icons.notifications_active_rounded
+                                          : Icons.notifications_none_rounded,
+                                      key: ValueKey(following),
+                                      color: following ? accent : muted,
+                                    ),
+                                  ),
+                                ),
+                              IconButton(
+                                onPressed: () =>
+                                    setState(() => reverse = !reverse),
+                                tooltip: reverse
+                                    ? 'Сначала первые'
+                                    : 'Сначала новые',
+                                icon: const Icon(Icons.swap_vert_rounded),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          if (data.episodes.isEmpty)
+                            const Text(
+                              'Опубликованных серий пока нет',
+                              style: TextStyle(color: muted),
+                            )
+                          else if (episodes.isEmpty) ...[
+                            const Text(
+                              'Все вышедшие серии просмотрены',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: muted),
+                            ),
+                            TextButton(
                               onPressed: () =>
-                                  setState(() => reverse = !reverse),
-                              tooltip: reverse
-                                  ? 'Сначала первые'
-                                  : 'Сначала новые',
-                              icon: const Icon(Icons.swap_vert_rounded),
+                                  setState(() => hideWatched = false),
+                              child: const Text('Показать все серии'),
                             ),
                           ],
-                        ),
-                        const SizedBox(height: 8),
-                        if (data.episodes.isEmpty)
-                          const Text(
-                            'Опубликованных серий пока нет',
-                            style: TextStyle(color: muted),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
-                SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 22),
-                  sliver: SliverList.builder(
-                    itemCount: data.episodes.length,
-                    itemBuilder: rows(target?.id),
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(18, 0, 18, 22),
+                    sliver: episodeList(episodes, target?.id),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
-      ),
-    ),
+      );
+    },
   );
 
-  IndexedWidgetBuilder rows(String? targetId) => (_, i) {
-    final e = data.episodes[reverse ? data.episodes.length - 1 - i : i];
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 9),
-      child: episodeRow(e, targetId),
+  Widget episodeList(List<AnimeEpisode> episodes, String? targetId) {
+    Widget tile(int index) {
+      final episode = episodes[reverse ? episodes.length - 1 - index : index];
+      return KeyedSubtree(
+        key: ValueKey(episode.id),
+        child: episodeRow(episode, targetId),
+      );
+    }
+
+    return SliverLayoutBuilder(
+      builder: (context, box) {
+        final pair =
+            data.episodes.length >= 4 &&
+            box.crossAxisExtent >= MediaQuery.textScalerOf(context).scale(630);
+        return SliverList.builder(
+          itemCount: pair ? (episodes.length + 1) ~/ 2 : episodes.length,
+          itemBuilder: (_, i) => Padding(
+            padding: const EdgeInsets.only(bottom: 9),
+            child: pair
+                ? IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(child: tile(2 * i)),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: 2 * i + 1 < episodes.length
+                              ? tile(2 * i + 1)
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
+                    ),
+                  )
+                : tile(i),
+          ),
+        );
+      },
     );
-  };
+  }
 }

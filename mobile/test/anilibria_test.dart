@@ -53,6 +53,8 @@ void main() {
       }
       for (final address in [
         'https://aniliberty.top.evil.test/anime/releases/demo',
+        'https://aniliberty.top/anime/releases/%ff',
+        'https://dreamerscast.com/home/release/%c0',
         'https://aniliberty.top/anime/releases/a%2Fb',
         'https://name@aniliberty.top/anime/releases/demo',
         'http://aniliberty.top/anime/releases/demo',

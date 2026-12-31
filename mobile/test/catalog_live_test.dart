@@ -1,9 +1,56 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:dreamlib/anime_providers.dart';
+import 'package:dreamlib/catalog_search.dart';
 import 'package:dreamlib/manga_catalog.dart';
+import 'package:dreamlib/media_sources.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  if (const bool.fromEnvironment('LIVE_DISCOVERY')) {
+    test(
+      'Combined search keeps results from independent live catalogs',
+      () async {
+        final search = CatalogSearch(const MangaApi(), const AnimeProviders());
+        addTearDown(search.dispose);
+        final complete = Completer<void>();
+        search.addListener(() {
+          if (search.groups.isNotEmpty &&
+              search.pending == 0 &&
+              !complete.isCompleted) {
+            complete.complete();
+          }
+        });
+        search.submit('Магическая битва', mediaSources);
+        await complete.future.timeout(const Duration(seconds: 70));
+        expect(search.groups.map((g) => g.source), orderedEquals(mediaSources));
+        final keys = <String>{};
+        final kinds = <MediaKind>{};
+        for (final group in search.groups) {
+          final count = group.items.length;
+          stdout.writeln(
+            '${group.source.label} · ${group.failed ? "unavailable" : count}',
+          );
+          if (group.failed) {
+            expect(group.page, 0);
+            expect(group.items, isEmpty);
+            continue;
+          }
+          expect(group.page, 1);
+          for (final match in group.items) {
+            expect(match.source, group.source);
+            expect(match.title.trim(), isNotEmpty);
+            expect(keys.add(match.key), isTrue, reason: match.key);
+            kinds.add(match.source.kind);
+          }
+        }
+        expect(keys, hasLength(search.count));
+        expect(kinds, MediaKind.values.toSet());
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+  }
   if (!const bool.fromEnvironment('LIVE_CATALOG')) return;
   const api = MangaApi();
   for (final site in MangaSite.values) {

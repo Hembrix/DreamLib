@@ -162,6 +162,59 @@ class Reveal extends StatelessWidget {
   }
 }
 
+/// Split related lists across a tablet and keep a single scroll on phones.
+class AdaptiveColumns extends StatelessWidget {
+  final Widget first;
+  final Widget second;
+  const AdaptiveColumns(this.first, this.second, {super.key});
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      if (box.maxWidth < MediaQuery.textScalerOf(context).scale(630)) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [first, const SizedBox(height: 12), second],
+        );
+      }
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: first),
+          const SizedBox(width: 20),
+          Expanded(child: second),
+        ],
+      );
+    },
+  );
+}
+
+class ReleaseBadge extends StatelessWidget {
+  final int count;
+  final String label;
+  const ReleaseBadge(this.count, this.label, {super.key});
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: '$label · $count',
+    excludeSemantics: true,
+    child: DecoratedBox(
+      decoration: const BoxDecoration(color: accent, borderRadius: radius),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        child: Text(
+          count > 99 ? '99+' : '+$count',
+          style: const TextStyle(
+            color: ink,
+            fontWeight: FontWeight.w700,
+            fontSize: 12,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 class AnimatedMeter extends StatelessWidget {
   final double value;
   const AnimatedMeter(this.value, {super.key});

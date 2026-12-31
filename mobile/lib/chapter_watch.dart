@@ -116,7 +116,7 @@ class ChapterWatch {
     final result = <int, EpisodeRef>{};
     for (final entry in all) {
       if (entry.branch != branch) {
-        if (source.remanga) throw invalidChapter;
+        if (source.provider.chaptersByBranch) throw invalidChapter;
         continue;
       }
       if (entry.id <= 0 ||

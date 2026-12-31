@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dreamlib/app_update_card.dart';
+import 'package:dreamlib/apk_download.dart';
 import 'package:dreamlib/app_updates.dart';
 import 'package:dreamlib/github_releases.dart';
 import 'package:dreamlib/style.dart';
@@ -61,6 +62,10 @@ void main() {
   AppUpdates make({String installed = '0.9.9', bool worker = false}) {
     final updates = AppUpdates(
       prefs: prefs,
+      download: ApkDownload(
+        directory: () async =>
+            throw UnsupportedError('No Android cache in widget tests'),
+      ),
       github: github,
       background: worker,
       getVersion: () async => installed,
@@ -109,6 +114,58 @@ void main() {
     );
     expect(AppRelease.fromCache(release.toMap()).apk, release.apk);
   });
+
+  test('Release notes and digest survive a restart and invalid metadata cannot enable an APK', () {
+    final value = data()..['body'] = '## Изменения\r\n- Встроенная установка';
+    final asset = value['assets'][0] as Map;
+    asset['digest'] = 'sha256:${'A' * 64}';
+    final release = AppRelease.fromGitHub(value);
+    final restored = AppRelease.fromCache(release.toMap());
+    expect(restored.notes, 'Изменения\n• Встроенная установка');
+    expect(restored.digest, 'sha256:${'a' * 64}');
+    for (final digest in ['sha256:bad', 'other:${'0' * 64}', 3]) {
+      asset['digest'] = digest;
+      expect(AppRelease.fromGitHub(value).apk, isNull);
+      expect(
+        AppRelease.fromCache({...release.toMap(), 'digest': digest}).apk,
+        isNull,
+      );
+    }
+    asset.remove('digest');
+    asset['size'] = AppRelease.maxBytes + 1;
+    expect(AppRelease.fromGitHub(value).apk, isNull);
+  });
+
+  testWidgets(
+    'Unpublished APK stays in the app and offers retry, with local release notes',
+    (t) async {
+      final updates = make();
+      final payload = data()
+        ..['assets'] = []
+        ..['body'] = 'Изменения интерфейса';
+      reply = (_) async =>
+          http.Response.bytes(utf8.encode(jsonEncode(payload)), 200);
+      await updates.check();
+      await t.pumpWidget(
+        MaterialApp(
+          theme: dreamTheme(),
+          home: Scaffold(body: AppUpdateCard(updates, onlyAvailable: true)),
+        ),
+      );
+      expect(find.textContaining('нет универсального APK'), findsOneWidget);
+      expect(find.textContaining('Скачать APK'), findsNothing);
+      await t.tap(find.text('Что нового'));
+      await t.pumpAndSettle();
+      expect(find.text('Изменения интерфейса'), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      reply = (_) async => ok();
+      await t.tap(find.text('Проверить ещё раз'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('Скачать APK'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    },
+  );
 
   test('Skip arbitrary URLs, unfinished uploads, split files and unsafe cache entries', () {
     for (final field in [
@@ -307,6 +364,29 @@ void main() {
       expect(calls, hasLength(2));
     },
   );
+
+  testWidgets('The feed only shows an available download, without settings', (
+    t,
+  ) async {
+    final updates = make();
+    await t.pumpWidget(
+      MaterialApp(
+        theme: dreamTheme(),
+        home: Scaffold(body: AppUpdateCard(updates, onlyAvailable: true)),
+      ),
+    );
+    expect(t.getSize(find.byType(AppUpdateCard)).height, 0);
+    await updates.check();
+    await t.pumpAndSettle();
+    expect(find.textContaining('Скачать APK 0.10.0'), findsOneWidget);
+    expect(find.byType(Switch), findsNothing);
+    expect(find.byTooltip('Проверить версию'), findsNothing);
+    reply = (_) async => ok('0.9.9');
+    await updates.check(manual: true);
+    await t.pumpAndSettle();
+    expect(find.textContaining('Скачать APK'), findsNothing);
+    expect(t.getSize(find.byType(AppUpdateCard)).height, 0);
+  });
 
   for (final width in [320.0, 820.0]) {
     testWidgets('Update controls on $width dp with large text', (tester) async {

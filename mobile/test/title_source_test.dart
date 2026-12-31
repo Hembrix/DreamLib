@@ -42,6 +42,26 @@ void main() {
     );
     expect(() => ml.parse('login required'), throwsFormatException);
   });
+  test('ReManga takes only the linked ComicSeries from a JSON-LD graph', () {
+    final source = match('https://remanga.org/manga/one/main')!;
+    const text = '''<script type="application/ld+json">
+      {"@graph":[
+        {"@type":"ComicSeries","url":"https://remanga.org/manga/two/main","name":"Другая","genre":["Школа"]},
+        {"@type":"ComicSeries","url":"https://remanga.org/manga/one/main","name":"Первая","genre":["Драма","Экшен","Драма"]},
+        {"@type":"WebPage","url":"https://remanga.org/manga/one/main","name":"Страница"}
+      ]}
+      </script>''';
+    final result = source.parse(text);
+    expect(result.name, 'Первая');
+    expect(result.genres, ['Драма', 'Экшен']);
+  });
+  test('ReManga can recover genres from confirmed public title metadata', () {
+    final source = match('https://remanga.org/manga/one/main')!;
+    final info = source.parse(
+      '''<script>window["__RQ_1"].push({"queries":[{"state":{"data":{"json":{"dir":"one","main_name":"Книга","genres":[{"name":"Школа"},{"name":"Экшен"}]}}}}]});</script>''',
+    );
+    expect(info.genres, ['Школа', 'Экшен']);
+  });
   test('ReManga includes branch count and first chapter from public JSON', () {
     final rem = match('https://remanga.org/manga/book')!;
     final info = rem.parse(

@@ -9,7 +9,7 @@ import 'title_source.dart';
 import 'anime_models.dart';
 export 'anime_models.dart';
 
-const _host = 'aniliberty.top';
+String get _host => AnimeSource.libria.host;
 const _invalid = FormatException('Не удалось распознать ответ AniLibria');
 final _alias = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,299}$');
 

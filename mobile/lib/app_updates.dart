@@ -6,6 +6,7 @@ import 'package:pub_semver/pub_semver.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'github_releases.dart';
+import 'apk_download.dart';
 
 final appUpdates = AppUpdates();
 
@@ -21,6 +22,7 @@ class AppUpdates extends ChangeNotifier {
   static const _notice = 'app.update.notified';
 
   final GitHubReleases github;
+  final ApkDownload download;
   final Future<String?> Function() getVersion;
   final DateTime Function() now;
   final bool background;
@@ -39,11 +41,12 @@ class AppUpdates extends ChangeNotifier {
 
   AppUpdates({
     this.github = const GitHubReleases(),
+    ApkDownload? download,
     this.getVersion = _androidVersion,
     this.background = false,
     SharedPreferencesAsync? prefs,
     this.now = DateTime.now,
-  }) {
+  }) : download = download ?? ApkDownload() {
     _prefs = prefs ?? SharedPreferencesAsync();
   }
 
@@ -55,9 +58,28 @@ class AppUpdates extends ChangeNotifier {
   }
 
   Future<void> check({bool manual = false}) {
+    if (download.busy) return Future.value();
     return _pending ??= _run(manual).whenComplete(() {
       _pending = null;
     });
+  }
+
+  Future<void> startUpdate() async {
+    final release = latest;
+    if (background ||
+        _pending != null ||
+        !available ||
+        release == null ||
+        release.apk == null) {
+      return;
+    }
+    await download.start(release);
+  }
+
+  @override
+  void dispose() {
+    download.dispose();
+    super.dispose();
   }
 
   DateTime? _time(Object? raw) =>
@@ -87,7 +109,7 @@ class AppUpdates extends ChangeNotifier {
   bool _due(DateTime time) {
     final last = _attempted;
     if (last == null || time.isBefore(last)) return true;
-    final delay = failed || latest == null
+    final delay = failed || latest?.apk == null
         ? const Duration(hours: 1)
         : const Duration(days: 1);
     return time.difference(last) >= delay;
@@ -131,13 +153,16 @@ class AppUpdates extends ChangeNotifier {
     } catch (_) {
       failed = true;
     } finally {
+      if (!background && installed != null && (!failed || latest != null)) {
+        await download.bind(available ? latest : null);
+      }
       busy = false;
       notifyListeners();
     }
   }
 
   Future<void> notifyNewVersion(Future<void> Function(String) send) async {
-    if (!available || failed || !automatic) return;
+    if (!available || latest?.apk == null || failed || !automatic) return;
     final version = latest!.version.toString();
     if (await _prefs.getString(_notice) == version ||
         await _prefs.getBool(_enabled) == false) {

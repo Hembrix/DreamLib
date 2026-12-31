@@ -8,14 +8,38 @@ import 'package:pub_semver/pub_semver.dart';
 const _project = 'Hembrix/DreamLib';
 const _invalid = FormatException('Не удалось проверить данные выпуска');
 final _tagPattern = RegExp(r'^v?(\d{1,5}\.\d{1,5}\.\d{1,5})$');
+final _sha256 = RegExp(r'^sha256:[0-9a-fA-F]{64}$');
 
 class AppRelease {
   final String tag;
   final Version version;
   final String? file;
   final int? bytes;
+  final String? digest;
+  final String notes;
 
-  AppRelease._(this.tag, this.version, this.file, this.bytes);
+  AppRelease._(
+    this.tag,
+    this.version,
+    this.file,
+    this.bytes, [
+    this.digest,
+    this.notes = '',
+  ]);
+
+  static String _notes(Object? value) {
+    if (value is! String) return '';
+    final plain = value
+        .replaceAll('\r', '')
+        .trim()
+        .replaceAll(RegExp(r'^#{1,6}\s+', multiLine: true), '')
+        .replaceAll(RegExp(r'^[*-] ', multiLine: true), '• ');
+    return plain.length <= 4000 ? plain : '${plain.substring(0, 4000)}…';
+  }
+
+  static const maxBytes = 512 * 1024 * 1024;
+  static bool _validDigest(Object? value) =>
+      value == null || value is String && _sha256.hasMatch(value);
 
   Uri get page => Uri.https('github.com', '/$_project/releases/tag/$tag');
   Uri? get apk => file == null
@@ -49,23 +73,35 @@ class AppRelease {
     }
     final tag = raw['tag_name'] as String;
     final version = _parse(tag);
-    final entry = AppRelease._(tag, version, null, null);
+    final notes = _notes(raw['body']);
+    final entry = AppRelease._(tag, version, null, null, null, notes);
     if (raw['html_url'] != entry.page.toString()) throw _invalid;
     for (final asset in raw['assets'] as List) {
       if (asset is! Map || asset['state'] != 'uploaded') continue;
-      final name = asset['name'], size = asset['size'];
+      final name = asset['name'],
+          size = asset['size'],
+          digest = asset['digest'];
       if (name is! String ||
           !_universal(name, version) ||
           size is! int ||
-          size <= 0) {
+          size <= 0 ||
+          size > maxBytes ||
+          !_validDigest(digest)) {
         continue;
       }
-      final candidate = AppRelease._(tag, version, name, size);
+      final candidate = AppRelease._(
+        tag,
+        version,
+        name,
+        size,
+        (digest as String?)?.toLowerCase(),
+        notes,
+      );
       if (asset['browser_download_url'] == candidate.apk.toString()) {
         return candidate;
       }
     }
-    // A release may only contain split APKs. Let the user choose on GitHub.
+    // Keep reporting the new version while a universal APK is unavailable.
     return entry;
   }
 
@@ -74,13 +110,24 @@ class AppRelease {
     final version = _parse(tag);
     final file = data['file'];
     final size = data['bytes'];
+    final digest = data['digest'];
+    final notes = _notes(data['notes']);
     if (file is String &&
         _universal(file, version) &&
         size is int &&
-        size > 0) {
-      return AppRelease._(tag, version, file, size);
+        size > 0 &&
+        size <= maxBytes &&
+        _validDigest(digest)) {
+      return AppRelease._(
+        tag,
+        version,
+        file,
+        size,
+        (digest as String?)?.toLowerCase(),
+        notes,
+      );
     }
-    return AppRelease._(tag, version, null, null);
+    return AppRelease._(tag, version, null, null, null, notes);
   }
 
   factory AppRelease.fromReleasePage(String location) {
@@ -90,7 +137,13 @@ class AppRelease {
     return release;
   }
 
-  Map<String, Object> toMap() => {'tag': tag, 'file': ?file, 'bytes': ?bytes};
+  Map<String, Object> toMap() => {
+    'tag': tag,
+    'file': ?file,
+    'bytes': ?bytes,
+    'digest': ?digest,
+    if (notes.isNotEmpty) 'notes': notes,
+  };
 }
 
 class ReleaseCheck {

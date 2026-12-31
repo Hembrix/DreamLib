@@ -41,12 +41,14 @@ class _DownloadsViewState extends State<DownloadsView> {
     }
   }
 
-  Widget jobCard(DownloadJob job, {required bool canMove}) {
+  Widget jobCard(DownloadJob job, {required bool canMove, Item? item}) {
     final queue = widget.shelf.queue;
     final active = queue.current?.key == job.key;
     final transfer = active ? queue.transfer : null;
     final retry = job.failed || job.paused;
-    final accent = Theme.of(context).colorScheme.primary;
+    final progress = transfer == null || transfer.pages.isEmpty
+        ? null
+        : (transfer.ready / transfer.pages.length).clamp(0.0, 1.0).toDouble();
     final status = job.failed
         ? 'Ошибка загрузки'
         : job.paused
@@ -54,8 +56,8 @@ class _DownloadsViewState extends State<DownloadsView> {
         : queue.stopped
         ? 'Очередь на паузе'
         : !active
-        ? 'В очереди'
-        : transfer == null
+        ? null
+        : transfer == null || progress == null
         ? 'Подготовка…'
         : 'Страниц ${transfer.ready} из ${transfer.pages.length}';
     return Card(
@@ -63,12 +65,16 @@ class _DownloadsViewState extends State<DownloadsView> {
       color: active ? const Color(0xff29243b) : panel,
       margin: const EdgeInsets.only(bottom: 8),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 4, 12),
+        padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
+                if (item != null) ...[
+                  SizedBox(width: 44, height: 60, child: BookCover(item)),
+                  const SizedBox(width: 12),
+                ],
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -77,22 +83,30 @@ class _DownloadsViewState extends State<DownloadsView> {
                         job.title,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(job.entry.label),
-                      const SizedBox(height: 3),
-                      Text(
-                        status,
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: job.failed
-                              ? Theme.of(context).colorScheme.error
-                              : active
-                              ? accent
-                              : Colors.white70,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 15,
                         ),
                       ),
+                      const SizedBox(height: 4),
+                      Text(
+                        job.entry.label,
+                        style: const TextStyle(color: muted, fontSize: 13),
+                      ),
+                      if (status != null) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          status,
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: job.failed
+                                ? Theme.of(context).colorScheme.error
+                                : active
+                                ? accent
+                                : Colors.white70,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -129,7 +143,20 @@ class _DownloadsViewState extends State<DownloadsView> {
                       ),
                     const PopupMenuItem(
                       value: 'cancel',
-                      child: Text('Убрать из очереди'),
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Убрать из очереди'),
+                            SizedBox(height: 3),
+                            Text(
+                              'Скачанные страницы останутся на устройстве',
+                              style: TextStyle(color: muted, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -137,10 +164,23 @@ class _DownloadsViewState extends State<DownloadsView> {
             ),
             if (active)
               Padding(
-                padding: const EdgeInsets.only(top: 12, right: 12),
-                child: transfer == null
+                padding: const EdgeInsets.only(top: 8, right: 10),
+                child: progress == null
                     ? const LinearProgressIndicator()
-                    : AnimatedMeter(transfer.ready / transfer.pages.length),
+                    : Row(
+                        children: [
+                          Expanded(child: AnimatedMeter(progress)),
+                          const SizedBox(width: 12),
+                          Text(
+                            '${(progress * 100).floor()}%',
+                            style: const TextStyle(
+                              color: accent,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
               ),
           ],
         ),
@@ -157,61 +197,86 @@ class _DownloadsViewState extends State<DownloadsView> {
         final jobs = queue.items;
         final active = jobs.contains(queue.current) ? queue.current : null;
         final shown = jobs.where((job) => job != active).take(visible).toList();
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+        final storage = _Storage(
+          shelf: widget.shelf,
+          history: widget.history,
+          revision: (
+            queue.current?.key,
+            jobs.length,
+            queue.stopped,
+            active?.failed,
+            active?.paused,
+          ),
+        );
+        final list = LayoutBuilder(
+          builder: (context, box) {
+            final narrow =
+                box.maxWidth < MediaQuery.textScalerOf(context).scale(320);
+            final covers = {
+              if (!narrow)
+                for (final item in widget.shelf.items) item.id: item,
+            };
+            final label = queue.stopped ? 'Возобновить' : 'Пауза для всех';
+            final icon = Icon(
+              queue.stopped ? Icons.play_arrow_rounded : Icons.pause_rounded,
+            );
+            final toggle = saving
+                ? null
+                : () => change(() => queue.setStopped(!queue.stopped));
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
-                  child: Text(
-                    'Очередь · ${jobs.length}',
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Очередь · ${jobs.length}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 18,
+                        ),
+                      ),
+                    ),
+                    if (jobs.isNotEmpty || queue.stopped)
+                      if (narrow)
+                        IconButton(
+                          tooltip: label,
+                          onPressed: toggle,
+                          icon: icon,
+                          color: accent,
+                        )
+                      else
+                        TextButton.icon(
+                          onPressed: toggle,
+                          icon: icon,
+                          label: Text(label),
+                        ),
+                  ],
                 ),
-                if (jobs.isNotEmpty || queue.stopped)
-                  TextButton.icon(
-                    onPressed: saving
-                        ? null
-                        : () => change(() => queue.setStopped(!queue.stopped)),
-                    icon: Icon(
-                      queue.stopped
-                          ? Icons.play_arrow_rounded
-                          : Icons.pause_rounded,
-                    ),
-                    label: Text(
-                      queue.stopped ? 'Возобновить' : 'Пауза для всех',
-                    ),
+                const SizedBox(height: 8),
+                if (active != null)
+                  jobCard(active, canMove: false, item: covers[active.book]),
+                for (final job in shown)
+                  jobCard(
+                    job,
+                    canMove: job != shown.first,
+                    item: covers[job.book],
+                  ),
+                if (jobs.length > visible + (active == null ? 0 : 1))
+                  TextButton(
+                    onPressed: () => setState(() => visible += 10),
+                    child: const Text('Показать ещё'),
+                  ),
+                if (jobs.isEmpty)
+                  const Text(
+                    'Откройте список глав и выберите «Скачать главу» в меню ⋮.',
+                    style: TextStyle(height: 1.45, color: muted),
                   ),
               ],
-            ),
-            const SizedBox(height: 10),
-            if (active != null) jobCard(active, canMove: false),
-            for (final job in shown) jobCard(job, canMove: job != shown.first),
-            if (jobs.length > visible + (active == null ? 0 : 1))
-              TextButton(
-                onPressed: () => setState(() => visible += 10),
-                child: const Text('Показать ещё'),
-              ),
-            Text(
-              jobs.isEmpty
-                  ? 'Откройте список глав и выберите «Скачать главу» в меню ⋮.'
-                  : 'Если убрать главу из очереди, загруженные страницы останутся на устройстве.',
-              style: const TextStyle(height: 1.45, color: Colors.white70),
-            ),
-            const SizedBox(height: 22),
-            _Storage(
-              shelf: widget.shelf,
-              history: widget.history,
-              revision: (
-                queue.current?.key,
-                jobs.length,
-                queue.stopped,
-                active?.failed,
-                active?.paused,
-              ),
-            ),
-          ],
+            );
+          },
         );
+        return AdaptiveColumns(list, storage);
       },
     );
   }
@@ -343,23 +408,36 @@ class _StorageState extends State<_Storage> {
             Expanded(
               child: Text(
                 'На устройстве',
-                style: Theme.of(context).textTheme.titleLarge,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 18,
+                ),
               ),
             ),
             IconButton(
               tooltip: 'Обновить объём загрузок',
               onPressed: scan,
-              icon: const Icon(Icons.refresh),
+              icon: const Icon(Icons.refresh_rounded),
             ),
           ],
         ),
         if (scanning && usage.isEmpty) const LinearProgressIndicator(),
-        Text(
-          'Скачано глав · $complete     ${_size(sum)}',
-          style: TextStyle(
-            color: Theme.of(context).colorScheme.primary,
-            fontWeight: FontWeight.w600,
-          ),
+        Wrap(
+          runSpacing: 4,
+          spacing: 16,
+          children: [
+            Text(
+              'Скачано глав · $complete',
+              style: const TextStyle(color: muted),
+            ),
+            Text(
+              _size(sum),
+              style: const TextStyle(
+                color: accent,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
         ),
         if (partial > 0)
           Text(
@@ -370,22 +448,27 @@ class _StorageState extends State<_Storage> {
           const Text(
             'Не удалось подсчитать все файлы. Нажмите ↻ для повторной проверки.',
           ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
         for (final item in widget.shelf.items)
           if (usage[item.id] case final data?
               when data.complete + data.partial > 0)
             ListTile(
-              contentPadding: EdgeInsets.zero,
+              contentPadding: const EdgeInsets.symmetric(vertical: 3),
               leading: SizedBox(width: 42, height: 56, child: BookCover(item)),
               title: Text(
                 item.title,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 15,
+                ),
               ),
               subtitle: Text(
                 'Готово · ${data.complete}${data.partial > 0 ? "   Частично · ${data.partial}" : ""}   ${_size(data.bytes)}',
+                style: const TextStyle(color: muted, fontSize: 13),
               ),
-              trailing: const Icon(Icons.chevron_right),
+              trailing: const Icon(Icons.chevron_right_rounded, color: muted),
               onTap: () => showBook(item),
             ),
       ],

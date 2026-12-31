@@ -1,5 +1,9 @@
 import 'package:dreamlib/anime_library.dart';
 import 'package:dreamlib/anime_screen.dart';
+import 'package:dreamlib/anime_shelf.dart';
+import 'package:dreamlib/library_tools.dart';
+import 'package:dreamlib/media_sources.dart';
+import 'package:dreamlib/source_picker.dart';
 import 'package:dreamlib/anilibria.dart';
 import 'package:dreamlib/style.dart';
 import 'package:flutter/services.dart';
@@ -50,6 +54,82 @@ class _Player extends DreamPlayer {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final data = AnimeRelease.fromMap(exampleAnime()..remove('poster'));
+
+  test('Batch refresh respects the selected site, deduplicates titles and stops between releases', () async {
+    final db = await memory.databaseFactoryMemory.openDatabase(
+      'refresh-selection',
+    );
+    addTearDown(db.close);
+    final dream = DreamFixture();
+    final movies = _Movies();
+    final library = AnimeLibrary(
+      db,
+      api: movies,
+      dream: dream,
+      player: _Player(),
+    );
+    addTearDown(library.dispose);
+    await library.save(data);
+    for (final n in [34, 35, 36]) {
+      await library.save(await dream.release('$n-demo'));
+    }
+    dream.requests.clear();
+    final counts = <int>[];
+    final selected = [
+      for (final key in ['dc:34', 'dc:34', 'dc:35', 'dc:36'])
+        library.items[key]!,
+    ];
+    final failed = await library.refreshSaved(
+      selected,
+      stopped: () => counts.length == 2,
+      progress: counts.add,
+    );
+    expect(counts, [1, 2]);
+    expect(movies.paths, isEmpty);
+    expect(dream.requests, ['/home/release/34-demo', '/home/release/35-demo']);
+    expect(failed, isEmpty);
+    expect(library.items, hasLength(4));
+    await library.remove('dc:34');
+    dream.requests.clear();
+    await library.refreshSaved(
+      [selected.first],
+      stopped: () => false,
+      progress: (_) {},
+    );
+    expect(dream.requests, isEmpty);
+    expect(library.items.containsKey('dc:34'), isFalse);
+    expect(library.items.containsKey('34'), isTrue);
+  });
+
+  test(
+    'One failing provider does not discard the successful refresh of another',
+    () async {
+      final db = await memory.databaseFactoryMemory.openDatabase(
+        'refresh-partial',
+      );
+      addTearDown(db.close);
+      final movies = _Movies();
+      final library = AnimeLibrary(
+        db,
+        api: movies,
+        dream: DreamFixture('invalid'),
+        player: _Player(),
+      );
+      addTearDown(library.dispose);
+      await library.save(data);
+      await library.save(await DreamFixture().release('34-demo'));
+      final counts = <int>[];
+      final failed = await library.refreshSaved(
+        library.items.values,
+        stopped: () => false,
+        progress: counts.add,
+      );
+      expect(counts, [1, 2]);
+      expect(failed.single.release.info.key, 'dc:34');
+      expect(movies.paths, ['anime/releases/34']);
+      expect(library.items, hasLength(2));
+    },
+  );
 
   test(
     'Persist series metadata and resume unfinished then next unwatched episode',
@@ -160,6 +240,89 @@ void main() {
       },
     );
   }
+
+  testWidgets('History opens the exact episode from the chosen provider', (
+    t,
+  ) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(390, 844);
+    addTearDown(t.view.reset);
+    final db = (await t.runAsync(
+      () => memory.databaseFactoryMemory.openDatabase('anime-recent'),
+    ))!;
+    addTearDown(db.close);
+    final player = _Player();
+    final library = AnimeLibrary(
+      db,
+      api: _Movies(),
+      dream: DreamFixture(),
+      player: player,
+    );
+    final cast = await library.dream.release('34-demo');
+    await t.runAsync(() async {
+      await library.save(cast);
+      await library.save(data);
+      await library.play(cast, cast.episodes.last);
+      await library.play(data, data.episodes.first);
+    });
+    player.played.clear();
+    await t.pumpWidget(
+      MaterialApp(
+        theme: dreamTheme(),
+        home: Scaffold(
+          body: AnimeShelf(
+            library,
+            ShelfView(MediaKind.anime, null),
+            header: const SizedBox(),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('Серия 1 · 00:40'), findsOneWidget);
+    await t.tap(find.byTooltip('Недавно смотрели · 2'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Серия 2 · 00:40'));
+    await t.pumpAndSettle();
+    final detail = t.widget<AnimeDetail>(find.byType(AnimeDetail));
+    expect(detail.release.info.key, cast.info.key);
+    expect(detail.selected, cast.episodes.last.id);
+    expect(player.played.single.id, cast.episodes.last.id);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'Hiding watched episodes never changes progress or the playlist',
+    (t) async {
+      final db = (await t.runAsync(
+        () => memory.databaseFactoryMemory.openDatabase('unwatched'),
+      ))!;
+      addTearDown(db.close);
+      final player = _Player();
+      final library = AnimeLibrary(db, api: _Movies(), player: player);
+      await t.runAsync(() async {
+        await library.save(data);
+        await library.mark(data, data.episodes.first, true);
+      });
+      await t.pumpWidget(
+        MaterialApp(theme: dreamTheme(), home: AnimeDetail(library, data)),
+      );
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('Скрыть просмотренные'));
+      await t.pumpAndSettle();
+      expect(find.text('Серия 1'), findsNothing);
+      expect(find.text('Серия 2'), findsOneWidget);
+      expect(find.text('Осталось · 1'), findsOneWidget);
+      await t.tap(find.byTooltip('Показать все серии'));
+      await t.pumpAndSettle();
+      expect(find.text('Серия 1'), findsOneWidget);
+      expect(library.watched(data), 1);
+      expect(data.episodes, hasLength(2));
+      expect(player.played, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    },
+  );
 
   test(
     'Same release ID on two sites never merges a show or its playback history',
@@ -307,7 +470,11 @@ void main() {
             home: Scaffold(
               body: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 18),
-                child: AnimeScreen(library, const SizedBox()),
+                child: AnimeScreen(
+                  library,
+                  (_) => const SizedBox(),
+                  preferences: SourcePreferences(null),
+                ),
               ),
             ),
           ),

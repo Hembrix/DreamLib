@@ -1,7 +1,13 @@
 import 'dart:async';
 
+import 'anime_shelf.dart';
+import 'browse_controls.dart';
 import 'catalog_screen.dart';
-import 'catalog_session.dart';
+import 'global_search.dart';
+import 'library_tools.dart';
+import 'library_query.dart';
+import 'media_sources.dart';
+import 'discovery.dart';
 import 'manga_catalog.dart';
 import 'anime_library.dart';
 import 'anime_screen.dart';
@@ -18,6 +24,7 @@ import 'downloads_view.dart';
 import 'package:image_size_getter/image_size_getter.dart' as img;
 
 import 'reader.dart';
+import 'recent_reading.dart';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:sembast/sembast.dart';
@@ -26,19 +33,24 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'library.dart';
 import 'shelf.dart';
+import 'saved_catalog.dart';
 
 import 'style.dart';
 
 const statuses = ['В планах', 'Читаю', 'Прочитано'];
 
+enum _Section { library, catalog, updates, downloads }
+
 class Books extends StatefulWidget {
   final Shelf shelf;
   final History history;
   final MangaApi mangaApi;
+  final Discovery? discovery;
   const Books(
     this.shelf,
     this.history, {
     this.mangaApi = const MangaApi(),
+    this.discovery,
     super.key,
   });
   @override
@@ -46,26 +58,35 @@ class Books extends StatefulWidget {
 }
 
 class _BooksState extends State<Books> {
-  String query = '', filter = 'Все';
-  int tab = 0;
+  String query = '';
+  _Section tab = _Section.library;
+  late MediaKind media = MediaKind.values.firstWhere(
+    (kind) => kind.name == widget.history.settings?.getString('library.media'),
+    orElse: () => MediaKind.books,
+  );
+  late final discovery =
+      widget.discovery ?? Discovery(widget.history.settings, widget.mangaApi);
+  late final preferences = discovery.preferences;
+  late final catalog = discovery.catalog;
+  late final bookView = ShelfView(MediaKind.books, widget.history.settings);
+  late final animeView = ShelfView(MediaKind.anime, widget.history.settings);
+  String get filter => bookView.status;
+  String get order => bookView.order;
+  bool get grid => bookView.grid;
   bool busy = false, fetching = false;
   Shelf get shelf => widget.shelf;
   AnimeLibrary get anime => shelf.anime;
   AnimeLink? animeStart;
-  late final catalog = CatalogSession(
-    api: widget.mangaApi,
-    site: widget.history.settings?.getString('catalog.site') == 'mangalib'
-        ? MangaSite.mangalib
-        : MangaSite.remanga,
-  );
+  final animeSession = AnimeSession();
   late final AppLifecycleListener life;
   late final Timer timer;
   bool checking = false;
   bool active = true;
-  late bool grid = widget.history.settings?.getBool('library.grid') ?? true;
   @override
   void initState() {
     super.initState();
+    final site = widget.history.settings?.getString('catalog.anime');
+    if (site != null) anime.source = savedSource(AnimeSource.values, site);
     notificationOpen.addListener(showUpdates);
     life = AppLifecycleListener(
       onResume: () {
@@ -95,7 +116,7 @@ class _BooksState extends State<Books> {
     if (!notificationOpen.value || !mounted) return;
     notificationOpen.value = false;
     Navigator.of(context).popUntil((route) => route.isFirst);
-    setState(() => tab = 3);
+    changeTab(_Section.updates);
     unawaited(shelf.reload());
     if (anime.watch != null) unawaited(anime.reload());
   }
@@ -157,12 +178,7 @@ class _BooksState extends State<Books> {
 
   void result(bool added) {
     if (!mounted) return;
-    setState(() {
-      tab = 0;
-      filter = 'Все';
-      query = '';
-      search.clear();
-    });
+    showAdded(MediaKind.books);
     message(added ? 'Добавлено в библиотеку' : 'Уже есть в библиотеке');
   }
 
@@ -221,23 +237,23 @@ class _BooksState extends State<Books> {
   Future<void> addLink() async {
     final data = await showDialog<(String, Uri)>(
       context: context,
-      builder: (_) => const LinkDialog(''),
+      builder: (_) => LinkDialog('', defaultKind: media),
     );
     if (data == null || !mounted) return;
     setState(() => fetching = true);
     final link = AnimeLink.match(data.$2);
     if (link != null) {
       if (link.catalog) {
-        anime.source = link.source;
-        changeTab(2, initial: link);
+        rememberAnimeSource(link.source);
+        changeTab(_Section.catalog, kind: MediaKind.anime, initial: link);
         return;
       }
       try {
         final release = await anime.resolve(link);
         await anime.save(release);
         if (!mounted) return;
-        anime.source = link.source;
-        changeTab(2);
+        rememberAnimeSource(link.source);
+        showAdded(MediaKind.anime);
         Navigator.push(
           context,
           MaterialPageRoute(
@@ -270,12 +286,7 @@ class _BooksState extends State<Books> {
         cover: await title.cover(info?.image),
       );
       if (!mounted || item == null) return;
-      setState(() {
-        tab = 0;
-        filter = 'Все';
-        query = '';
-        search.clear();
-      });
+      showAdded(MediaKind.books);
       if (info == null) message('Карточка недоступна. Ссылка сохранена.');
       await read(item);
       return;
@@ -364,15 +375,14 @@ class _BooksState extends State<Books> {
     notificationOpen.removeListener(showUpdates);
     life.dispose();
     timer.cancel();
-    catalog.dispose();
+    if (widget.discovery == null) discovery.dispose();
+    bookView.dispose();
+    animeView.dispose();
     search.dispose();
     super.dispose();
   }
 
   bool searching = false;
-  late String order =
-      widget.history.settings?.getString('library.order') ??
-      'Недавно добавленные';
   Future<void> addMenu() async {
     final action = await showModalBottomSheet<int>(
       context: context,
@@ -396,122 +406,62 @@ class _BooksState extends State<Books> {
                 ListTile(
                   leading: const Icon(Icons.link_rounded, color: accent),
                   title: const Text('По ссылке'),
-                  subtitle: const Text(
-                    'ReManga, MangaLib, AniLibria, Dream Cast',
+                  subtitle: Text(
+                    mediaSources
+                        .where((s) => s.kind == media)
+                        .map((s) => s.label)
+                        .join(', '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                   ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.pop(ctx, 1),
                 ),
                 ListTile(
-                  leading: const Icon(Icons.folder_open_rounded, color: accent),
-                  title: const Text('С устройства'),
-                  subtitle: const Text('Архив CBZ или ZIP'),
+                  leading: const Icon(Icons.explore_outlined, color: accent),
+                  title: const Text('Открыть каталог'),
+                  subtitle: Text(media.label),
                   trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.pop(ctx, 2),
+                  onTap: () => Navigator.pop(ctx, 3),
                 ),
+                if (media == MediaKind.books)
+                  ListTile(
+                    leading: const Icon(
+                      Icons.folder_open_rounded,
+                      color: accent,
+                    ),
+                    title: const Text('С устройства'),
+                    subtitle: const Text('Архив CBZ или ZIP'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.pop(ctx, 2),
+                  ),
               ],
             ),
           ),
         ),
       ),
     );
-    if (action != null && mounted) {
+    if (action == 3 && mounted) {
+      changeTab(_Section.catalog);
+    } else if (action != null && mounted) {
       await guard(action == 1 ? addLink : importBook);
     }
   }
 
-  Widget resumeCard() {
-    final id = widget.history.last;
-    if (id == null) return const SizedBox.shrink();
-    final online = id.startsWith('online/');
-    final item = shelf.items
-        .where(
-          (i) =>
-              i.status != 'Прочитано' &&
-              (online
-                  ? id.startsWith('online/${i.id}/') && i.source != null
-                  : i.id == id && i.bytes != null),
-        )
-        .firstOrNull;
-    if (item == null) return const SizedBox.shrink();
-    final meta = widget.history.settings?.getStringList('reader.lastOnline');
-    final known =
-        online && meta != null && meta.length == 3 && meta.first == id;
-    final total = online
-        ? (known ? int.tryParse(meta.last) : null)
-        : item.count;
-    final chapter = known ? 'Глава ${meta[1]} · ' : '';
-    final current = (widget.history.positions[id] ?? 0).floor() + 1;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 20),
-      child: Material(
-        clipBehavior: Clip.antiAlias,
-        color: const Color(0xff242033),
-        borderRadius: BorderRadius.circular(22),
-        child: InkWell(
-          onTap: () {
-            if (online) {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) =>
-                      ChapterList(item, shelf, widget.history, resume: id),
-                ),
-              );
-            } else {
-              guard(() => read(item));
-            }
-          },
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                SizedBox(width: 68, height: 95, child: BookCover(item)),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Продолжить чтение',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: accent,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 5),
-                      Text(
-                        item.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 17,
-                          height: 1.2,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '$chapterСтр. $current${total == null ? "" : " из $total"}',
-                        style: const TextStyle(fontSize: 12, color: muted),
-                      ),
-                      if (total != null && total > 0) ...[
-                        const SizedBox(height: 9),
-                        AnimatedMeter(current / total),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 12),
-                const CircleAvatar(
-                  radius: 20,
-                  backgroundColor: accent,
-                  child: Icon(Icons.play_arrow_rounded, color: ink, size: 26),
-                ),
-              ],
-            ),
-          ),
+  void continueReading(Item item, ReadingPoint point) {
+    if (item.bytes != null) {
+      guard(() => read(item));
+      return;
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ChapterList(
+          item,
+          shelf,
+          widget.history,
+          resume: point.key,
+          initialBranch: point.branch,
         ),
       ),
     );
@@ -554,7 +504,7 @@ class _BooksState extends State<Books> {
     );
     final site = item.source?.site ?? item.link?.host ?? 'CBZ';
     final fresh = shelf.watchedBook(item.id)?.fresh.length ?? 0;
-    final position = widget.history.positions[item.id];
+    final point = widget.history.resumeFor(item.id, pageCount: item.count);
     final status = '${item.status}${fresh > 0 ? " · +$fresh" : ""}';
     final content = grid
         ? InkWell(
@@ -569,16 +519,24 @@ class _BooksState extends State<Books> {
                     fit: StackFit.expand,
                     children: [
                       cover,
+                      if (fresh > 0)
+                        Positioned(
+                          top: 10,
+                          left: 8,
+                          child: ReleaseBadge(fresh, 'Новых глав'),
+                        ),
                       Positioned(
-                        top: 6,
-                        right: 6,
-                        child: Material(
-                          color: const Color(0xd91b1c25),
-                          shape: const CircleBorder(),
-                          child: SizedBox.square(
-                            dimension: 36,
-                            child: menu(item),
-                          ),
+                        top: 0,
+                        right: 0,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            const CircleAvatar(
+                              radius: 15,
+                              backgroundColor: Color(0xd91b1c25),
+                            ),
+                            menu(item),
+                          ],
                         ),
                       ),
                       Positioned(
@@ -615,8 +573,9 @@ class _BooksState extends State<Books> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                SizedBox(
-                  height: MediaQuery.textScalerOf(context).scale(15) * 2.5,
+                Tooltip(
+                  message: item.title,
+                  excludeFromSemantics: true,
                   child: Text(
                     item.title,
                     maxLines: 2,
@@ -646,7 +605,7 @@ class _BooksState extends State<Books> {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        status,
+                        item.status,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 12, color: muted),
@@ -694,9 +653,7 @@ class _BooksState extends State<Books> {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            position == null
-                                ? status
-                                : '$status · Стр. ${position.floor() + 1}',
+                            point == null ? status : '$status · ${point.label}',
                             style: const TextStyle(fontSize: 12, color: muted),
                           ),
                         ],
@@ -715,137 +672,207 @@ class _BooksState extends State<Books> {
     );
   }
 
-  Widget toolbar(int count) => Row(
-    children: [
-      Expanded(
-        child: Text(
-          'Моя полка  ·  $count',
-          style: const TextStyle(
-            fontSize: 19,
-            letterSpacing: -.4,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ),
-      PopupMenuButton<String>(
-        initialValue: order,
-        tooltip: 'Сортировка',
-        icon: const Icon(Icons.sort_rounded, color: muted),
-        onSelected: (s) {
-          setState(() => order = s);
-          widget.history.settings?.setString('library.order', s);
-        },
-        itemBuilder: (_) => [
-          for (final s in ['Недавно добавленные', 'По названию', 'По статусу'])
-            PopupMenuItem(value: s, child: Text(s)),
-        ],
-      ),
-      IconButton(
-        tooltip: grid ? 'Показать списком' : 'Показать обложки',
-        icon: AnimatedSwitcher(
-          duration: motion(context),
-          child: Icon(
-            grid ? Icons.view_list_rounded : Icons.grid_view_rounded,
-            key: ValueKey(grid),
-            color: muted,
-          ),
-        ),
-        onPressed: () {
-          setState(() => grid = !grid);
-          widget.history.settings?.setBool('library.grid', grid);
-        },
-      ),
-    ],
-  );
+  void closeSearch() {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      searching = false;
+      search.clear();
+      query = '';
+    });
+  }
 
-  Widget filters() => SingleChildScrollView(
-    scrollDirection: Axis.horizontal,
-    child: Row(
-      children: [
-        for (final s in ['Все', ...statuses])
-          Padding(
-            padding: const EdgeInsets.only(right: 7),
-            child: Semantics(
-              button: true,
-              selected: filter == s,
-              child: GestureDetector(
-                onTap: () => setState(() => filter = s),
-                child: AnimatedContainer(
-                  duration: motion(context),
-                  curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: filter == s ? accent : panel,
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 11,
-                  ),
-                  child: AnimatedDefaultTextStyle(
-                    duration: motion(context),
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: filter == s ? ink : const Color(0xffc7c7d3),
-                    ),
-                    child: Text(s),
-                  ),
-                ),
+  Widget searchField() => Padding(
+    padding: const EdgeInsets.only(bottom: 10),
+    child: TextField(
+      controller: search,
+      autofocus: true,
+      textInputAction: TextInputAction.search,
+      onChanged: (v) => setState(() => query = v),
+      decoration: InputDecoration(
+        prefixIcon: IconButton(
+          tooltip: 'Закрыть поиск',
+          onPressed: closeSearch,
+          icon: const Icon(Icons.arrow_back_rounded),
+        ),
+        hintText: 'Название, жанр или сайт',
+        hintStyle: const TextStyle(fontSize: 15, color: muted),
+        suffixIcon: query.isEmpty
+            ? null
+            : IconButton(
+                tooltip: 'Очистить поиск',
+                onPressed: () => setState(() {
+                  search.clear();
+                  query = '';
+                }),
+                icon: const Icon(Icons.close_rounded),
               ),
-            ),
-          ),
-      ],
+      ),
     ),
   );
 
   Widget header() => Padding(
-    padding: const EdgeInsets.only(bottom: 20),
+    padding: EdgeInsets.only(bottom: tab == _Section.library ? 2 : 12),
     child: Row(
       children: [
         Expanded(
-          child: Text(
-            destinations[tab].$1,
-            style: const TextStyle(
-              fontSize: 29,
-              height: 1.2,
-              fontWeight: FontWeight.w800,
-              letterSpacing: -1,
-            ),
-          ),
-        ),
-        if (tab == 0) ...[
-          IconButton(
-            tooltip: 'Поиск',
-            onPressed: () {
-              setState(() {
-                searching = !searching;
-                if (!searching) {
-                  search.clear();
-                  query = '';
-                }
-              });
-            },
-            icon: AnimatedSwitcher(
-              duration: motion(context),
-              child: Icon(
-                searching ? Icons.close_rounded : Icons.search_rounded,
-                key: ValueKey(searching),
-                size: 26,
+          child: FittedBox(
+            alignment: Alignment.centerLeft,
+            fit: BoxFit.scaleDown,
+            child: Text(
+              destinations[tab.index].$1,
+              style: const TextStyle(
+                fontSize: 29,
+                height: 1.2,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -1,
               ),
             ),
           ),
+        ),
+        if (tab == _Section.library) ...[
+          IconButton(
+            tooltip: 'Поиск',
+            onPressed: () => setState(() => searching = true),
+            icon: const Icon(Icons.search_rounded, size: 26),
+          ),
           const SizedBox(width: 4),
           IconButton.filled(
-            tooltip: 'Добавить книгу',
+            tooltip: media == MediaKind.books
+                ? 'Добавить книгу'
+                : 'Добавить аниме',
             onPressed: busy ? null : addMenu,
             icon: const Icon(Icons.add_rounded, size: 26),
           ),
+        ],
+        if (tab == _Section.updates) ...[
+          if (shelf.watched.isNotEmpty || anime.subscriptions.isNotEmpty)
+            IconButton(
+              tooltip: 'Проверить сейчас',
+              onPressed: checking ? null : () => check(manual: true),
+              icon: checking
+                  ? const SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded),
+            ),
+          if (shelf.android)
+            ListenableBuilder(
+              listenable: appUpdates,
+              builder: (_, _) => IconButton(
+                tooltip: 'Настройки обновлений',
+                onPressed: () => showUpdateSettings(context),
+                icon: Badge(
+                  isLabelVisible: appUpdates.failed,
+                  child: const Icon(Icons.settings_outlined),
+                ),
+              ),
+            ),
         ],
       ],
     ),
   );
 
-  Widget library(List<Item> items) {
+  void searchSites([String input = '']) {
+    FocusScope.of(context).unfocus();
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => GlobalSearch(
+          shelf,
+          widget.history,
+          catalog,
+          preferences,
+          initial: tab == _Section.library ? query : input,
+        ),
+      ),
+    );
+  }
+
+  Widget libraryHeader() {
+    final filter = LibraryQuery(query);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (searching) searchField() else header(),
+        MediaTabs(
+          media,
+          onChanged: changeMedia,
+          counts: {
+            MediaKind.books: filter.empty
+                ? shelf.items.length
+                : shelf.items.where((item) => item.matchesQuery(filter)).length,
+            MediaKind.anime: filter.empty
+                ? anime.items.length
+                : anime.items.values
+                      .where((item) => matchesAnime(item.release, filter))
+                      .length,
+          },
+          onSearch: searching ? searchSites : null,
+        ),
+        if (fetching) const LinearProgressIndicator(),
+      ],
+    );
+  }
+
+  Widget library() => PopScope(
+    canPop: !searching,
+    onPopInvokedWithResult: (popped, _) {
+      if (!popped && searching) closeSearch();
+    },
+    child: media == MediaKind.books
+        ? books()
+        : AnimeShelf(
+            anime,
+            animeView,
+            header: libraryHeader(),
+            searching: searching,
+            query: query,
+            openCatalog: busy ? null : () => changeTab(_Section.catalog),
+            addLink: busy ? null : () => guard(addLink),
+          ),
+  );
+
+  Widget books() {
+    final words = LibraryQuery(query);
+    final origins = <String, String>{};
+    final from = <Item, String>{};
+    for (final item in shelf.items) {
+      final source = item.source?.provider;
+      final id = source?.id ?? (item.link == null ? 'local' : 'external');
+      origins[id] =
+          source?.label ??
+          (item.link == null ? 'С устройства' : 'Другие ссылки');
+      from[item] = id;
+    }
+    final origin = origins.containsKey(bookView.origin)
+        ? bookView.origin
+        : null;
+    final tracked = {
+      for (final entry in shelf.watched) entry.book: entry.fresh.length,
+    };
+    final buckets = ShelfCounts(
+      bookView,
+      statuses,
+      subscriptions: tracked.isNotEmpty,
+    );
+    final counts = buckets.values;
+    final items = <Item>[];
+    for (final item in shelf.items) {
+      if (origin != null && from[item] != origin) continue;
+      if (!item.matchesQuery(words)) continue;
+      if (buckets.include(item.status, fresh: tracked[item.id])) {
+        items.add(item);
+      }
+    }
+    if (order == 'Недавно читали') {
+      final unread = {for (final item in items) item.id: item};
+      items
+        ..clear()
+        ..addAll([
+          for (final id in widget.history.recentBooks) ?unread.remove(id),
+          ...unread.values,
+        ]);
+    }
     if (order == 'По названию') {
       items.sort(
         (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
@@ -858,46 +885,43 @@ class _BooksState extends State<Books> {
       );
     }
     return CustomScrollView(
-      key: PageStorageKey('library-$filter-$grid'),
+      key: PageStorageKey('library-$filter-$origin-$grid-$searching'),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       slivers: [
         SliverToBoxAdapter(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              header(),
-              MotionSize(
-                duration: motion(context),
-                alignment: Alignment.topCenter,
-                child: searching
-                    ? Padding(
-                        padding: const EdgeInsets.only(bottom: 18),
-                        child: TextField(
-                          controller: search,
-                          autofocus: true,
-                          onChanged: (v) => setState(() => query = v),
-                          decoration: const InputDecoration(
-                            prefixIcon: Icon(Icons.search),
-                            hintText: 'Название, жанр или сайт',
-                          ),
-                        ),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-              if (fetching) const LinearProgressIndicator(),
-              if (!searching && filter == 'Все') resumeCard(),
-              if (shelf.items.isNotEmpty) ...[
-                filters(),
-                const SizedBox(height: 12),
-                toolbar(items.length),
-                const SizedBox(height: 8),
-              ],
-              if (items.isEmpty && shelf.items.isNotEmpty)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 28),
+              libraryHeader(),
+              if (!searching && filter == 'Все')
+                RecentReading(items, widget.history, continueReading),
+              if (shelf.items.isNotEmpty)
+                LibraryTools(bookView, counts, origins),
+              if (items.isEmpty && (shelf.items.isNotEmpty || searching))
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 28),
                   child: Center(
-                    child: Text(
-                      'На этой полке пока нет книг',
-                      style: TextStyle(color: muted),
+                    child: Column(
+                      children: [
+                        Text(
+                          query.trim().isNotEmpty
+                              ? 'Ничего не найдено'
+                              : 'На этой полке пока нет книг',
+                          style: const TextStyle(color: muted),
+                        ),
+                        if (filter != 'Все' && counts['Все']! > 0)
+                          TextButton(
+                            onPressed: () => bookView.selectStatus('Все'),
+                            child: Text(
+                              'Показать на всех полках · ${counts['Все']}',
+                            ),
+                          )
+                        else if (filter != 'Все' || origin != null)
+                          TextButton(
+                            onPressed: bookView.reset,
+                            child: const Text('Сбросить фильтры'),
+                          ),
+                      ],
                     ),
                   ),
                 ),
@@ -932,7 +956,9 @@ class _BooksState extends State<Books> {
                         ),
                         const SizedBox(height: 20),
                         FilledButton.icon(
-                          onPressed: busy ? null : () => changeTab(1),
+                          onPressed: busy
+                              ? null
+                              : () => changeTab(_Section.catalog),
                           icon: const Icon(Icons.explore_outlined),
                           label: const Text('Открыть каталог'),
                         ),
@@ -988,10 +1014,30 @@ class _BooksState extends State<Books> {
     );
   }
 
-  void changeTab(int i, {AnimeLink? initial}) {
+  void rememberAnimeSource(AnimeSource source) {
+    anime.source = source;
+    widget.history.settings?.setString('catalog.anime', source.id);
+  }
+
+  void showAdded(MediaKind kind) {
+    (kind == MediaKind.books ? bookView : animeView).reset();
+    closeSearch();
+    changeTab(_Section.library, kind: kind);
+  }
+
+  void changeMedia(MediaKind kind) {
+    if (kind == media) return;
+    changeTab(tab, kind: kind);
+  }
+
+  void changeTab(_Section next, {MediaKind? kind, AnimeLink? initial}) {
     FocusScope.of(context).unfocus();
     setState(() {
-      tab = i;
+      tab = next;
+      if (kind != null && kind != media) {
+        media = kind;
+        widget.history.settings?.setString('library.media', media.name);
+      }
       animeStart = initial;
     });
   }
@@ -1003,7 +1049,6 @@ class _BooksState extends State<Books> {
       Icons.collections_bookmark_rounded,
     ),
     ('Каталог', Icons.explore_outlined, Icons.explore_rounded),
-    ('Аниме', Icons.smart_display_outlined, Icons.smart_display_rounded),
     (
       'Обновления',
       Icons.notifications_none_rounded,
@@ -1012,9 +1057,11 @@ class _BooksState extends State<Books> {
     ('Загрузки', Icons.download_outlined, Icons.download_rounded),
   ];
 
+  static const shortLabels = ['Полка', 'Каталог', 'Новое', 'Загрузки'];
+
   Widget destinationIcon(int i) {
     final icon = Icon(destinations[i].$2);
-    if (i == 3) {
+    if (i == _Section.updates.index) {
       return ListenableBuilder(
         listenable: Listenable.merge([
           shelf,
@@ -1036,7 +1083,7 @@ class _BooksState extends State<Books> {
         },
       );
     }
-    if (i != 4) return icon;
+    if (i != _Section.downloads.index) return icon;
     return ListenableBuilder(
       listenable: shelf.queue,
       builder: (_, _) => Badge.count(
@@ -1049,6 +1096,48 @@ class _BooksState extends State<Books> {
     );
   }
 
+  Widget catalogPage() {
+    Widget tabs(String text) => MediaTabs(
+      media,
+      onChanged: changeMedia,
+      onSearch: () => searchSites(text.contains('://') ? '' : text.trim()),
+    );
+    final paste = busy ? null : () => guard(addLink);
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped) changeTab(_Section.library);
+      },
+      child: media == MediaKind.books
+          ? CatalogScreen(
+              catalog,
+              shelf,
+              widget.history,
+              preferences: preferences,
+              tabs: tabs,
+              paste: paste,
+              adding: fetching,
+              openSite: busy
+                  ? null
+                  : () => guard(() => external(catalog.site.page)),
+            )
+          : AnimeScreen(
+              anime,
+              tabs,
+              key: ValueKey(animeStart),
+              preferences: preferences,
+              initial: animeStart,
+              session: animeSession,
+              paste: paste,
+              openSite: busy
+                  ? null
+                  : () => guard(
+                      () => external(Uri.https(anime.source.host, '/')),
+                    ),
+            ),
+    );
+  }
+
   Widget navigationRail(bool extended) {
     final labels =
         !extended && MediaQuery.textScalerOf(context).scale(11) <= 12;
@@ -1058,23 +1147,23 @@ class _BooksState extends State<Books> {
       minWidth: 92,
       minExtendedWidth: 210,
       backgroundColor: panel,
-      selectedIndex: tab,
-      onDestinationSelected: changeTab,
+      selectedIndex: tab.index,
+      onDestinationSelected: (i) => changeTab(_Section.values[i]),
       indicatorColor: const Color(0xff393050),
       selectedIconTheme: const IconThemeData(color: accent),
       unselectedIconTheme: const IconThemeData(color: muted),
       labelType: labels
           ? NavigationRailLabelType.all
           : NavigationRailLabelType.none,
-      selectedLabelTextStyle: const TextStyle(
+      selectedLabelTextStyle: TextStyle(
         fontFamily: 'Roboto',
-        fontSize: 11,
+        fontSize: extended ? 14 : 11,
         color: accent,
         fontWeight: FontWeight.w700,
       ),
-      unselectedLabelTextStyle: const TextStyle(
+      unselectedLabelTextStyle: TextStyle(
         fontFamily: 'Roboto',
-        fontSize: 11,
+        fontSize: extended ? 14 : 11,
         color: muted,
         fontWeight: FontWeight.w500,
       ),
@@ -1118,28 +1207,31 @@ class _BooksState extends State<Books> {
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final useRail = size.width >= 600;
+    final short = size.width < MediaQuery.textScalerOf(context).scale(344);
     final extended =
         size.width >= 1100 && MediaQuery.textScalerOf(context).scale(16) <= 19;
     return Scaffold(
       bottomNavigationBar: useRail
           ? null
-          : NavigationBar(
-              selectedIndex: tab,
-              animationDuration: motion(context, 320),
-              labelBehavior:
-                  size.width < 385 ||
-                      MediaQuery.textScalerOf(context).scale(11) > 12
-                  ? NavigationDestinationLabelBehavior.onlyShowSelected
-                  : NavigationDestinationLabelBehavior.alwaysShow,
-              onDestinationSelected: changeTab,
-              destinations: [
-                for (final (i, section) in destinations.indexed)
-                  NavigationDestination(
-                    icon: destinationIcon(i),
-                    selectedIcon: Icon(section.$3),
-                    label: section.$1,
-                  ),
-              ],
+          : MediaQuery.withClampedTextScaling(
+              maxScaleFactor: (size.width / (short ? 290 : 344))
+                  .clamp(1.0, 1.4)
+                  .toDouble(),
+              child: NavigationBar(
+                selectedIndex: tab.index,
+                animationDuration: motion(context, 320),
+                labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+                onDestinationSelected: (i) => changeTab(_Section.values[i]),
+                destinations: [
+                  for (final (i, section) in destinations.indexed)
+                    NavigationDestination(
+                      icon: destinationIcon(i),
+                      selectedIcon: Icon(section.$3),
+                      tooltip: section.$1,
+                      label: short ? shortLabels[i] : section.$1,
+                    ),
+                ],
+              ),
             ),
       body: SafeArea(
         bottom: useRail,
@@ -1155,59 +1247,29 @@ class _BooksState extends State<Books> {
                     child: ListenableBuilder(
                       listenable: Listenable.merge([
                         shelf,
+                        bookView,
                         widget.history,
                         anime,
                       ]),
                       builder: (context, _) {
-                        final items = shelf.items
-                            .where(
-                              (i) =>
-                                  i.matches(query) &&
-                                  (filter == 'Все' || filter == i.status),
-                            )
-                            .toList();
                         return Reveal(
                           key: ValueKey(tab),
-                          child: tab == 0
-                              ? library(items)
-                              : tab == 1
-                              ? CatalogScreen(
-                                  catalog,
-                                  shelf,
-                                  widget.history,
-                                  paste: busy ? null : () => guard(addLink),
-                                  openSite: busy
-                                      ? null
-                                      : () => guard(
-                                          () => external(catalog.site.page),
-                                        ),
-                                  adding: fetching,
-                                )
-                              : tab == 2
-                              ? AnimeScreen(
-                                  anime,
-                                  header(),
-                                  initial: animeStart,
-                                )
-                              : ListView(
-                                  key: PageStorageKey('tab$tab'),
-                                  padding: const EdgeInsets.only(bottom: 24),
-                                  children: [
-                                    header(),
-                                    if (fetching)
-                                      const LinearProgressIndicator(),
-                                    if (tab == 4)
-                                      DownloadsView(shelf, widget.history)
-                                    else
-                                      Updates(
-                                        shelf,
-                                        widget.history,
-                                        checking
-                                            ? null
-                                            : () => check(manual: true),
-                                      ),
-                                  ],
-                                ),
+                          child: switch (tab) {
+                            _Section.library => library(),
+                            _Section.catalog => catalogPage(),
+                            _ => ListView(
+                              key: PageStorageKey('tab$tab'),
+                              padding: const EdgeInsets.only(bottom: 24),
+                              children: [
+                                header(),
+                                if (fetching) const LinearProgressIndicator(),
+                                if (tab == _Section.downloads)
+                                  DownloadsView(shelf, widget.history)
+                                else
+                                  Updates(shelf, widget.history),
+                              ],
+                            ),
+                          },
                         );
                       },
                     ),
@@ -1224,7 +1286,12 @@ class _BooksState extends State<Books> {
 
 class LinkDialog extends StatefulWidget {
   final String initial;
-  const LinkDialog(this.initial, {super.key});
+  final MediaKind defaultKind;
+  const LinkDialog(
+    this.initial, {
+    this.defaultKind = MediaKind.books,
+    super.key,
+  });
   @override
   State<LinkDialog> createState() => _LinkDialogState();
 }
@@ -1236,10 +1303,12 @@ class _LinkDialogState extends State<LinkDialog> {
       TitleSource.match(Uri.tryParse(url.trim()) ?? Uri());
   AnimeLink? get animeLink => AnimeLink.match(Uri.tryParse(url.trim()));
   bool get anime => animeLink != null;
+  bool get animeInput =>
+      anime || url.trim().isEmpty && widget.defaultKind == MediaKind.anime;
   String? error;
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: Text(anime ? 'Ссылка на аниме' : 'Ссылка на книгу'),
+    title: Text(animeInput ? 'Ссылка на аниме' : 'Ссылка на книгу'),
     content: SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1257,7 +1326,7 @@ class _LinkDialogState extends State<LinkDialog> {
               errorText: error,
             ),
           ),
-          if (!anime)
+          if (!animeInput)
             TextField(
               onChanged: (v) => name = v,
               decoration: const InputDecoration(
@@ -1269,10 +1338,12 @@ class _LinkDialogState extends State<LinkDialog> {
             Text(
               animeLink!.catalog
                   ? (animeLink!.schedule
-                        ? 'Откроем расписание Dream Cast по дням недели.'
-                        : 'Откроем каталог Dream Cast с поиском по названию.')
-                  : '${animeLink!.source.label} · Добавим в «Мои аниме» обложку, описание и опубликованные серии.',
+                        ? 'Откроем расписание ${animeLink!.source.label} по дням недели.'
+                        : 'Откроем каталог ${animeLink!.source.label} с поиском по названию.')
+                  : '${animeLink!.source.label} · Добавим в библиотеку обложку, описание и опубликованные серии.',
             )
+          else if (animeInput)
+            const Text('Вставьте ссылку на аниме с поддерживаемого сайта.')
           else if (title != null)
             Text(
               '${title!.site} · Загрузим обложку и описание. ${title!.chapter == null ? "" : "Сохраним главу в карточке. "}Доступные главы можно читать в DreamLib.',

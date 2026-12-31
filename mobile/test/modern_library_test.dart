@@ -66,36 +66,58 @@ void main() {
                       const [
                         'Библиотека',
                         'Каталог',
-                        'Аниме',
                         'Обновления',
                         'Загрузки',
                       ].contains(w.data),
                 ),
               );
-        expect(tabs, findsNWidgets(5));
+        expect(tabs, findsNWidgets(4));
+        await tap(find.text('Аниме'));
+        expect(find.text('Первое аниме'), findsOneWidget);
+        expect(find.text(first), findsNothing);
+        await tap(find.text('Книги'));
         await tap(tabs.at(1));
         expect(find.text('Вставить ссылку'), findsOneWidget);
         expect(find.text('MangaLib'), findsOneWidget);
-        await tap(tabs.at(2));
+        await tap(find.text('Аниме'));
         expect(find.text('Новые серии'), findsOneWidget);
-        await tap(tabs.at(4));
+        await tap(tabs.at(3));
         expect(find.text('Очередь · 0'), findsOneWidget);
         expect(find.text('На устройстве'), findsOneWidget);
         await tap(tabs.first);
+        expect(find.text('Первое аниме'), findsOneWidget);
+        await tap(find.text('Книги'));
         expect(find.text(first), findsOneWidget);
 
-        await tap(find.text('В планах').first);
+        if (size.width < 600) await tap(find.byTooltip('Выбрать полку'));
+        await tap(
+          size.width < 600
+              ? find.widgetWithText(CheckedPopupMenuItem<String>, 'В планах')
+              : find.text('В планах').first,
+        );
         expect(find.text(second), findsOneWidget);
         expect(find.text(first), findsNothing);
-        await tap(find.text('Все'));
+        if (size.width < 600) await tap(find.byTooltip('Выбрать полку'));
+        await tap(
+          size.width < 600
+              ? find.widgetWithText(CheckedPopupMenuItem<String>, 'Все')
+              : find.text('Все'),
+        );
+        expect(find.text(first), findsOneWidget);
         await tap(find.byTooltip('Поиск'));
         await tester.enterText(find.byType(TextField), 'ОГНИ');
         await tester.pumpAndSettle();
         expect(find.text(first), findsOneWidget);
         expect(find.text(second), findsNothing);
-        await tap(find.byTooltip('Поиск'));
+        await tap(find.byTooltip('Очистить поиск'));
+        expect(find.text(second), findsOneWidget);
+        await tap(find.byTooltip('Закрыть поиск'));
         expect(find.byType(TextField), findsNothing);
         expect(find.text(second), findsOneWidget);
+        await tap(find.byTooltip('Поиск'));
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.byType(TextField), findsNothing);
 
         await tap(find.byTooltip('Добавить книгу'));
         expect(find.text('С устройства'), findsOneWidget);

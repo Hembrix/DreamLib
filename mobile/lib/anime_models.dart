@@ -1,13 +1,17 @@
-const _host = 'aniliberty.top';
-const dreamCastHost = 'dreamerscast.com';
+import 'media_sources.dart';
+export 'media_sources.dart' show AnimeSource, dreamCastHost;
 
-enum AnimeSource {
-  libria('AniLibria'),
-  dreamCast('Dream Cast');
+String get _host => AnimeSource.libria.host;
 
-  const AnimeSource(this.label);
-  final String label;
-}
+const animeWeekdays = [
+  'Понедельник',
+  'Вторник',
+  'Среда',
+  'Четверг',
+  'Пятница',
+  'Суббота',
+  'Воскресенье',
+];
 
 final _dreamSlug = RegExp(r'^([1-9]\d{0,8})-[a-zA-Z0-9][a-zA-Z0-9_-]{0,299}$');
 int? dreamReleaseId(String slug) =>
@@ -43,20 +47,22 @@ final _uuid = RegExp(
   caseSensitive: false,
 );
 
+enum _LinkKind { catalog, schedule, release, episode }
+
 /// Only a validated ID/alias from the link is ever used in API requests.
 class AnimeLink {
-  final String value;
-  final bool episode;
   final AnimeSource source;
-  const AnimeLink._(
-    this.value, {
-    this.episode = false,
-    this.source = AnimeSource.libria,
-  });
+  final String value;
+  final Uri page;
+  final _LinkKind _kind;
 
-  bool get catalog =>
-      source == AnimeSource.dreamCast && (value.isEmpty || schedule);
-  bool get schedule => source == AnimeSource.dreamCast && value == 'schedule';
+  AnimeLink._(this.source, this.value, this.page, this._kind);
+  AnimeLink._release(AnimeSource source, String value)
+    : this._(source, value, source.releasePage(value), _LinkKind.release);
+
+  bool get episode => _kind == _LinkKind.episode;
+  bool get catalog => _kind == _LinkKind.catalog || schedule;
+  bool get schedule => _kind == _LinkKind.schedule;
 
   static AnimeLink? match(Uri? uri) {
     if (uri == null ||
@@ -65,66 +71,79 @@ class AnimeLink {
         uri.port != 443) {
       return null;
     }
-    final path = uri.pathSegments.toList();
-    if (path.isNotEmpty && path.last.isEmpty) path.removeLast();
-    if (uri.host == dreamCastHost || uri.host == 'www.$dreamCastHost') {
-      if (path.isEmpty) {
-        return const AnimeLink._('', source: AnimeSource.dreamCast);
+    try {
+      final source = AnimeSource.fromHost(uri.host);
+      if (source == null) return null;
+      final path = uri.pathSegments.toList();
+      if (path.isNotEmpty && path.last.isEmpty) path.removeLast();
+      final schedule = source.schedulePage;
+      if (schedule != null &&
+          (uri.path == schedule.path || uri.path == '${schedule.path}/')) {
+        return AnimeLink._(source, 'schedule', schedule, _LinkKind.schedule);
       }
-      if (path.length == 2 && path.first == 'home' && path.last == 'schedule') {
-        return const AnimeLink._('schedule', source: AnimeSource.dreamCast);
-      }
-      if (path.length == 3 &&
-          path[0] == 'home' &&
-          path[1] == 'release' &&
-          dreamReleaseId(path[2]) != null) {
-        return AnimeLink._(path.last, source: AnimeSource.dreamCast);
-      }
+      return switch (source) {
+        AnimeSource.libria => _libria(path),
+        AnimeSource.dreamCast => switch (path) {
+          [] => AnimeLink._(
+            source,
+            '',
+            Uri.https(source.host, '/'),
+            _LinkKind.catalog,
+          ),
+          ['home', 'release', final alias] when dreamReleaseId(alias) != null =>
+            AnimeLink._release(source, alias),
+          _ => null,
+        },
+      };
+    } on FormatException {
+      // Path segments can contain incomplete or invalid UTF-8.
       return null;
     }
-    if (!const {
-      'anilibria.tv',
-      'www.anilibria.tv',
-      'anilibria.top',
-      'www.anilibria.top',
-      'aniliberty.top',
-      'www.aniliberty.top',
-    }.contains(uri.host)) {
-      return null;
+  }
+
+  static AnimeLink? _libria(List<String> path) {
+    const source = AnimeSource.libria;
+    if (path case ['anime', 'releases', final alias]
+        when _alias.hasMatch(alias)) {
+      return AnimeLink._release(source, alias);
     }
-    if (path.length == 3 &&
-        path[0] == 'anime' &&
-        path[1] == 'releases' &&
-        _alias.hasMatch(path[2])) {
-      return AnimeLink._(path[2]);
+    if (path case ['anime', 'video', 'episode', final id]
+        when _uuid.hasMatch(id)) {
+      final value = id.toLowerCase();
+      return AnimeLink._(source, value, _episodePage(value), _LinkKind.episode);
     }
-    if (path.length == 4 &&
-        path[0] == 'anime' &&
-        path[1] == 'video' &&
-        path[2] == 'episode' &&
-        _uuid.hasMatch(path[3])) {
-      return AnimeLink._(path[3].toLowerCase(), episode: true);
-    }
-    if (path.length == 2 && path[0] == 'release' && path[1].endsWith('.html')) {
-      final code = path[1].substring(0, path[1].length - 5);
-      if (_alias.hasMatch(code)) return AnimeLink._(code);
+    if (path case ['release', final name] when name.endsWith('.html')) {
+      final alias = name.substring(0, name.length - 5);
+      if (_alias.hasMatch(alias)) return AnimeLink._release(source, alias);
     }
     return null;
   }
+}
 
-  Uri get page => source == AnimeSource.dreamCast
-      ? Uri.https(
-          dreamCastHost,
-          schedule
-              ? '/home/schedule'
-              : catalog
-              ? '/'
-              : '/home/release/$value',
-        )
-      : Uri.https(
-          _host,
-          episode ? '/anime/video/episode/$value' : '/anime/releases/$value',
-        );
+Uri _episodePage(String id) => Uri.https(_host, '/anime/video/episode/$id');
+
+extension on AnimeSource {
+  bool validRelease(int id, String alias) => switch (this) {
+    AnimeSource.libria => _alias.hasMatch(alias),
+    AnimeSource.dreamCast => dreamReleaseId(alias) == id,
+  };
+
+  Uri? posterFor(int id, Object? path) {
+    if (path is! String || path.contains(r'\') || path.contains('%')) {
+      return null;
+    }
+    switch (this) {
+      case AnimeSource.libria:
+        final prefix = '/storage/releases/posters/$id/';
+        if (!path.startsWith(prefix)) return null;
+        final uri = Uri.https(host, path);
+        return uri.path.startsWith(prefix) ? uri : null;
+      case AnimeSource.dreamCast:
+        return path.startsWith('/releases/')
+            ? dreamPoster(id, 'https://cache.dreamerscast.com$path')
+            : null;
+    }
+  }
 }
 
 String _text(Object? value, [int limit = 260]) {
@@ -137,7 +156,7 @@ class AnimeSummary {
   final int id;
   final AnimeSource source;
   // Keep the original AniLibria keys so existing histories survive upgrades.
-  String get key => source == AnimeSource.dreamCast ? 'dc:$id' : '$id';
+  String get key => source.key(id);
   final int? published, planned;
   final String title, alias, year, format, age, english;
   final Uri? poster;
@@ -154,21 +173,21 @@ class AnimeSummary {
     this.english = '',
     this.poster,
   });
-  Uri get page => source == AnimeSource.dreamCast
-      ? Uri.https(dreamCastHost, '/home/release/$alias')
-      : Uri.https(_host, '/anime/releases/$alias');
+  Uri get page => source.releasePage(alias);
   String get subtitle =>
       [format, year, age].where((x) => x.isNotEmpty).join(' · ');
 
   factory AnimeSummary.fromMap(Map row, {bool cached = false}) {
-    final dream = cached && row['source'] == 'dreamcast';
+    final provider = cached
+        ? AnimeSource.fromCache(row['source'])
+        : AnimeSource.libria;
     final id = row['id'];
     final alias = row['alias'];
     final name = row['name'];
     if (id is! int ||
         id <= 0 ||
         alias is! String ||
-        (dream ? dreamReleaseId(alias) != id : !_alias.hasMatch(alias)) ||
+        !provider.validRelease(id, alias) ||
         name is! Map) {
       throw _invalid;
     }
@@ -180,20 +199,9 @@ class AnimeSummary {
     final last = latest is Map ? latest['ordinal'] : null;
     final planned = row['episodes_total'];
     final raw = poster is Map ? (poster['preview'] ?? poster['src']) : null;
-    Uri? cover;
-    if (dream && raw is String && raw.startsWith('/releases/')) {
-      cover = dreamPoster(id, 'https://cache.dreamerscast.com$raw');
-    } else if (!dream &&
-        raw is String &&
-        raw.startsWith('/storage/releases/posters/$id/') &&
-        !raw.contains(r'\') &&
-        !raw.contains('%')) {
-      final uri = Uri.https(_host, raw);
-      if (uri.path.startsWith('/storage/releases/posters/$id/')) cover = uri;
-    }
     return AnimeSummary(
       id: id,
-      source: dream ? AnimeSource.dreamCast : AnimeSource.libria,
+      source: provider,
       published: last is int && last > 0 && last <= 3000 ? last : null,
       planned: planned is int && planned > 0 && planned <= 3000
           ? planned
@@ -206,14 +214,14 @@ class AnimeSummary {
           ? _text(row['age_rating']['label'], 12)
           : '',
       english: english,
-      poster: cover,
+      poster: provider.posterFor(id, raw),
     );
   }
 
   Map<String, Object> toMap() => {
     'id': id,
     'alias': alias,
-    if (source == AnimeSource.dreamCast) 'source': 'dreamcast',
+    'source': ?source.cacheKey,
     'name': {'main': title, 'english': english},
     if (year.isNotEmpty) 'year': int.parse(year),
     'type': {'value': format},
@@ -263,7 +271,7 @@ class AnimeEpisode {
       ? ordinal.toInt().toString()
       : ordinal.toString();
   String get label => 'Серия $number';
-  Uri get page => releasePage ?? Uri.https(_host, '/anime/video/episode/$id');
+  Uri get page => releasePage ?? _episodePage(id);
 
   /// Dream Cast identifies episodes by their position in the exported list.
   factory AnimeEpisode.dream(AnimeSummary info, int number, [Uri? master]) =>
@@ -391,29 +399,30 @@ class AnimeRelease {
     final now = DateTime.now();
     for (final raw in entries) {
       if (raw is! Map) throw _invalid;
-      if (info.source == AnimeSource.dreamCast) {
-        final n = episodes.length + 1;
-        if (raw['release_id'] != info.id ||
-            raw['ordinal'] != n ||
-            raw['id'] != 'ep-$n') {
-          throw _invalid;
-        }
-        episodes.add(AnimeEpisode.dream(info, n));
-        continue;
+      switch (info.source) {
+        case AnimeSource.dreamCast:
+          final n = episodes.length + 1;
+          if (raw['release_id'] != info.id ||
+              raw['ordinal'] != n ||
+              raw['id'] != 'ep-$n') {
+            throw _invalid;
+          }
+          episodes.add(AnimeEpisode.dream(info, n));
+        case AnimeSource.libria:
+          final published = raw['published_at'];
+          if (!cached &&
+              published is String &&
+              DateTime.tryParse(published)?.isAfter(now) == true) {
+            continue;
+          }
+          final ep = AnimeEpisode.fromMap(
+            raw,
+            info.id,
+            playable: !cached && !blocked,
+          );
+          if (!seen.add(ep.id)) throw _invalid;
+          episodes.add(ep);
       }
-      final published = raw['published_at'];
-      if (!cached &&
-          published is String &&
-          DateTime.tryParse(published)?.isAfter(now) == true) {
-        continue;
-      }
-      final ep = AnimeEpisode.fromMap(
-        raw,
-        info.id,
-        playable: !cached && !blocked,
-      );
-      if (!seen.add(ep.id)) throw _invalid;
-      episodes.add(ep);
     }
     episodes.sort((a, b) => a.ordinal.compareTo(b.ordinal));
     final total = row['episodes_total'];

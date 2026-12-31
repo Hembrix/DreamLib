@@ -3,12 +3,15 @@ import 'package:material_ui/material_ui.dart';
 import 'chapter_watch.dart';
 import 'online.dart';
 import 'style.dart';
+import 'subscription_header.dart';
 
 class WatchedUpdates extends StatefulWidget {
   final List<WatchState> rows;
   final void Function(WatchState, EpisodeRef?) onOpen;
   final void Function(WatchState, int?) onMark;
   final void Function(WatchState) onUnfollow;
+  final Widget? Function(String)? cover;
+  final bool onlyFresh;
 
   const WatchedUpdates({
     super.key,
@@ -16,6 +19,8 @@ class WatchedUpdates extends StatefulWidget {
     required this.onOpen,
     required this.onMark,
     required this.onUnfollow,
+    this.cover,
+    this.onlyFresh = false,
   });
 
   @override
@@ -104,49 +109,40 @@ class _WatchedUpdatesState extends State<WatchedUpdates> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          ListTile(
-            contentPadding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
-            title: Text(
-              watch.title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w700),
-            ),
-            subtitle: Padding(
-              padding: const EdgeInsets.only(top: 5),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    source,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: accent),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    watch.failed
-                        ? 'Не удалось обновить. Данные от $date'
-                        : 'Проверено $date',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: watch.failed ? const Color(0xffffbca6) : muted,
+          SubscriptionHeader(
+            cover: widget.cover?.call(watch.book),
+            title: watch.title,
+            subtitle: source,
+            failed: watch.failed,
+            detail: watch.failed
+                ? 'Не удалось обновить. Данные от $date'
+                : widget.onlyFresh
+                ? null
+                : 'Проверено $date',
+            trailing: widget.onlyFresh
+                ? null
+                : IconButton(
+                    tooltip: 'Отписаться',
+                    icon: const Icon(
+                      Icons.notifications_off_outlined,
+                      size: 20,
+                      color: muted,
                     ),
+                    onPressed: () => confirmUnfollow(watch),
                   ),
-                ],
-              ),
-            ),
-            trailing: IconButton(
-              tooltip: 'Отписаться',
-              icon: const Icon(
-                Icons.notifications_off_outlined,
-                size: 20,
-                color: muted,
-              ),
-              onPressed: () => confirmUnfollow(watch),
-            ),
-            onTap: () => widget.onOpen(watch, null),
+            onOpen: () => widget.onOpen(watch, null),
           ),
+          if (!widget.onlyFresh && fresh.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(left: 16, bottom: 8),
+              child: Text(
+                'Новые главы · ${fresh.length}',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
           if (fresh.isNotEmpty) ...[
             const Divider(height: 1, indent: 16, endIndent: 16),
             for (final e in fresh.take(limit)) episode(watch, e),
@@ -183,11 +179,9 @@ class _WatchedUpdatesState extends State<WatchedUpdates> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const SizedBox(height: 16),
         Text(
-          count == 0 ? 'Подписки · ${rows.length}' : 'Новые главы · $count',
-          style: Theme.of(context).textTheme.titleMedium
-              ?.copyWith(fontWeight: FontWeight.bold),
+          widget.onlyFresh ? 'Новые главы · $count' : 'Манга · ${rows.length}',
+          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
         ),
         for (final watch in ordered.take(visibleBooks)) ...[
           const SizedBox(height: 10),
@@ -198,7 +192,6 @@ class _WatchedUpdatesState extends State<WatchedUpdates> {
             onPressed: () => setState(() => visibleBooks += 5),
             child: Text('Другие подписки · ${rows.length - visibleBooks}'),
           ),
-        const SizedBox(height: 16),
       ],
     );
   }

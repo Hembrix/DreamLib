@@ -139,9 +139,12 @@ class _ChapterListState extends State<ChapterList> {
         await persist();
       }
       if (!mounted) return;
-      if (widget.initialBranch != null &&
-          lists.containsKey(widget.initialBranch)) {
-        selection = widget.initialBranch!;
+      final preferred = widget.initialBranch;
+      if (preferred != null &&
+          (lists.isEmpty ||
+              lists.containsKey(preferred) ||
+              book.info?.translations.containsKey(preferred) == true)) {
+        selection = preferred;
       }
       if (offline && !current.any(stored)) {
         selection =
@@ -156,7 +159,10 @@ class _ChapterListState extends State<ChapterList> {
       final target = widget.resume;
       final link = widget.requested;
       if (!mounted || (target == null && link == null)) return;
-      for (final list in lists.entries) {
+      for (final list in [
+        if (lists.containsKey(selection)) MapEntry(selection, current),
+        ...lists.entries.where((l) => l.key != selection),
+      ]) {
         final entry = list.value
             .where(
               (e) => target != null
@@ -167,13 +173,21 @@ class _ChapterListState extends State<ChapterList> {
             .firstOrNull;
         if (entry != null) {
           setState(() => selection = list.key);
-          await open(entry);
+          if (target != null && entry.locked) {
+            notify(
+              'Глава теперь доступна только на сайте. Выберите другую главу или перевод.',
+            );
+            return;
+          }
+          await open(entry, resuming: target != null);
           return;
         }
       }
-      if (mounted && link != null) {
+      if (mounted && warning == null) {
         notify(
-          'Глава не найдена в этом переводе. Выберите её в списке или откройте на сайте.',
+          target != null
+              ? 'Сохранённая глава не найдена. Обновите список или выберите другую главу.'
+              : 'Глава не найдена в этом переводе. Выберите её в списке или откройте на сайте.',
         );
       }
     } catch (_) {
@@ -271,7 +285,7 @@ class _ChapterListState extends State<ChapterList> {
       warning = null;
     });
     try {
-      if (source.remanga) {
+      if (source.provider.chaptersByBranch) {
         var available = book.info?.translations ?? const <String, String>{};
         if (available.isEmpty) available = (await source.fetch()).translations;
         if (available.isEmpty) throw invalidChapter;
@@ -382,7 +396,7 @@ class _ChapterListState extends State<ChapterList> {
     });
   }
 
-  Future<void> open(EpisodeRef entry) async {
+  Future<void> open(EpisodeRef entry, {bool resuming = false}) async {
     if (busy) return;
     if (entry.locked) {
       await web(entry.link(source));
@@ -405,6 +419,15 @@ class _ChapterListState extends State<ChapterList> {
           chapter = prefix;
         }
         if (!mounted) return;
+        final key = row.positionKey(book.id);
+        if (chapter.prefix &&
+            resuming &&
+            (widget.history.positions[key] ?? 0) >= chapter.pages.length) {
+          notify(
+            'Сохранённая страница ещё не загружена. Продолжите загрузку главы или откройте её с интернетом.',
+          );
+          return;
+        }
         if (book.status == 'В планах') {
           final latest = widget.shelf.items
               .where((i) => i.id == book.id)
@@ -423,19 +446,19 @@ class _ChapterListState extends State<ChapterList> {
           }
         }
         if (!mounted) return;
-        if (!chapter.prefix) {
-          await widget.history.settings?.setStringList('reader.lastOnline', [
-            row.positionKey(book.id),
-            row.number,
-            chapter.pages.length.toString(),
-          ]);
-        }
+        await widget.history.describeChapter(
+          book.id,
+          key,
+          row.number,
+          row.branch,
+          chapter.prefix ? null : chapter.pages.length,
+        );
         if (!mounted) return;
         final next = await Navigator.push<bool>(
           context,
           MaterialPageRoute(
             builder: (_) => Reader.online(
-              row.positionKey(book.id),
+              key,
               row.label,
               book.id,
               chapter,
@@ -739,7 +762,10 @@ class _ChapterListState extends State<ChapterList> {
                             ),
                           ),
                         ),
-                        Row(
+                        Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
                           children: [
                             FilterChip(
                               label: const Text('На устройстве'),
@@ -748,7 +774,6 @@ class _ChapterListState extends State<ChapterList> {
                                   ? null
                                   : (v) => setState(() => offline = v),
                             ),
-                            const Spacer(),
                             TextButton.icon(
                               onPressed: () =>
                                   setState(() => descending = !descending),

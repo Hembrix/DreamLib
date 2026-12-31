@@ -2,8 +2,8 @@ import 'dart:convert';
 
 import 'package:sqflite/sqflite.dart';
 
-import 'anilibria.dart';
-import 'dream_cast.dart';
+import 'anime_models.dart';
+import 'anime_providers.dart';
 
 typedef _Row = Map<String, Object?>;
 
@@ -68,10 +68,7 @@ class AnimeWatch {
     return AnimeWatch._(
       db,
       now ?? DateTime.now,
-      fetch ??
-          (info) => info.source == AnimeSource.dreamCast
-              ? const DreamCast().release(info.alias)
-              : const AniLibria().release(info.id.toString()),
+      fetch ?? const AnimeProviders().refresh,
     );
   }
 

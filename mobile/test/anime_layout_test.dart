@@ -107,9 +107,7 @@ void main() {
         final library = AnimeLibrary(db, dream: cast, watch: _Watches());
         final shelf = _Shelf(db, library)
           ..items = const [Item('book', 'Пример')];
-        await t.pumpWidget(
-          DreamLib(History((_, _) async {}), shelf: shelf),
-        );
+        await t.pumpWidget(DreamLib(History((_, _) async {}), shelf: shelf));
         await t.pumpAndSettle();
         final tab = size.width < 600
             ? find.byType(NavigationDestination).at(1)
@@ -130,8 +128,39 @@ void main() {
         expect(find.text('Каталог Dream Cast'), findsOneWidget);
         expect(library.items, isEmpty);
         expect(find.byType(AnimeScreen), findsOneWidget);
+        Future<void> switchTabs() async {
+          for (final n in [0, 1]) {
+            final destination = size.width < 600
+                ? find.byType(NavigationDestination).at(n)
+                : find.descendant(
+                    of: find.byType(NavigationRail),
+                    matching: find.text(n == 0 ? 'Библиотека' : 'Каталог'),
+                  );
+            await t.tap(destination);
+            await t.pumpAndSettle();
+          }
+        }
+
+        await t.enterText(find.byType(TextField), 'Пример');
+        await t.testTextInput.receiveAction(TextInputAction.search);
+        await t.pumpAndSettle();
+        final requests = cast.requests.length;
+        await switchTabs();
+        expect(cast.requests.length, requests);
+        expect(
+          t.widget<TextField>(find.byType(TextField)).controller!.text,
+          'Пример',
+        );
+        expect(find.textContaining('Результаты'), findsOneWidget);
         await t.tap(find.text('Расписание'));
         await t.pumpAndSettle();
+        await t.tap(find.text('Пн'));
+        await t.pumpAndSettle();
+        final scheduleRequests = cast.requests.length;
+        await switchTabs();
+        expect(cast.requests.length, scheduleRequests);
+        expect(find.text('Понедельник'), findsOneWidget);
+        expect(find.text('Сериал'), findsOneWidget);
         expect(
           t.getCenter(find.text('Пн')).dy,
           t.getCenter(find.text('Вс')).dy,
@@ -144,7 +173,7 @@ void main() {
         }
         await t.binding.handlePopRoute();
         await t.pumpAndSettle();
-        expect(find.textContaining('Мои аниме  ·'), findsOneWidget);
+        expect(find.text('Первое аниме'), findsOneWidget);
         expect(t.takeException(), isNull);
         await t.pumpWidget(const SizedBox());
       },

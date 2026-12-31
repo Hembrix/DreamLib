@@ -47,9 +47,7 @@ void main() {
       () => memory.databaseFactoryMemory.openDatabase('upgrade'),
     ))!;
     addTearDown(db.close);
-    final history = History((_, _) async {})
-      ..last = '1'
-      ..positions['1'] = 1;
+    final history = History((_, _) async {})..save('1', 1);
     await t.pumpWidget(DreamLib(history, shelf: Shelf(db)));
     await t.pumpAndSettle();
     expect(find.text('Открыть каталог'), findsOneWidget);
