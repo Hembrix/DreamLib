@@ -6,7 +6,7 @@
 
 ### [⬇ Скачать DreamLib — APK](https://github.com/Hembrix/DreamLib/releases/latest/download/DreamLib.apk)
 
-Версия 0.9.1 · 59,7 МБ · Android 7.0 и новее · один файл для телефонов и планшетов
+Версия 0.9.2 · 60,2 МБ · Android 7.0 и новее · один файл для телефонов и планшетов
 
 [Что нового в последней версии](https://github.com/Hembrix/DreamLib/releases/latest) · [Все версии](https://github.com/Hembrix/DreamLib/releases)
 
